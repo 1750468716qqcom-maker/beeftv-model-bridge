@@ -1,0 +1,200 @@
+"""Launch the Windows bridge, refresh authorized models and register them in BeefTV."""
+import argparse
+import asyncio
+from contextlib import ExitStack
+from getpass import getpass
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+
+from integration import beeftv as bt
+from integration.local import api_server, home, instance_lock, protected_read, protected_write, reserve, serving
+from pricing.build import build
+
+ROOT = Path(__file__).resolve().parent
+sys.path[:0] = [str(ROOT / "jimeng"), str(ROOT / "apijd")]
+GROUPS = ("image", "product", "upscale", "mj", "seconds", "clip", "tools", "voice", "music")
+
+
+def credentials(saved, change):
+    env = {key: os.environ[key] for key in ("BEEFTV_CLIENT_ID", "BEEFTV_CLIENT_TOKEN_FILE",
+                                              "BEEFTV_CLIENT_TOKEN") if os.environ.get(key)}
+    if env.get("BEEFTV_CLIENT_ID") and len(env) > 1:
+        return env
+    if not change and saved.get("client"):
+        return saved["client"]
+    print("请在 BeefTV 侧栏的 BeefTV MCP 新建一个读写连接。")
+    client = input("输入 BEEFTV_CLIENT_ID" + ("（回车沿用）" if saved.get("client") else "") + "  ").strip()
+    if not client and saved.get("client"):
+        return saved["client"]
+    password = getpass("输入 BEEFTV_CLIENT_TOKEN（输入时隐藏）  ").strip()
+    if not client or not password:
+        raise bt.SetupError("请填写完整的 BeefTV 连接信息。")
+    saved["client"] = {"BEEFTV_CLIENT_ID": client, "BEEFTV_CLIENT_TOKEN": password}
+    return saved["client"]
+
+
+def choose_sources(settings, previous, change):
+    if not change and settings.get("sources"):
+        sources = settings["sources"]
+        keys = previous.get("keys", {})
+    else:
+        print("\n选择要接入的渠道\n  1  即梦会员\n  2  APIJD 中转站\n  3  两者都用")
+        selection = input("输入 1、2 或 3  ").strip()
+        sources = {"1": ["jimeng"], "2": ["apijd"], "3": ["jimeng", "apijd"]}.get(selection)
+        if not sources:
+            raise bt.SetupError("请选择至少一种渠道。")
+        keys = dict(previous.get("keys", {}))
+        if "apijd" in sources:
+            print("按需填写你自己的 APIJD 密钥。回车跳过或沿用，输入 - 清除对应项。")
+            for kind, name in (("image", "生图"), ("video", "视频"), ("audio", "音频")):
+                value = getpass(name + ("（已保存）" if kind in keys else "") + "  ").strip()
+                if value == "-":
+                    keys.pop(kind, None)
+                elif value:
+                    keys[kind] = value
+    if "apijd" in sources and not keys:
+        raise bt.SetupError("APIJD 至少需要一个有效密钥。")
+    return sources, keys
+
+
+def member_models():
+    import dreamina
+    import catalog
+    try:
+        dreamina.personal_space()
+    except dreamina.Problem as exc:
+        if exc.error.get("code") == "cli_missing":
+            raise bt.SetupError("请安装官方即梦画布 CLI，或设置 DREAMINA_CLI 为可执行文件路径。") from None
+        if not exc.error.get("requires_login"):
+            raise bt.SetupError(exc.error["message"]) from None
+        print("请在即梦官方页面完成登录并选中个人空间。")
+        if subprocess.run([dreamina.CLI, "auth", "login"]).returncode:
+            raise bt.SetupError("即梦登录未完成。")
+        try:
+            dreamina.personal_space()
+        except dreamina.Problem as retry:
+            raise bt.SetupError(retry.error["message"]) from None
+    try:
+        profiles, specs = catalog.discover()
+    except dreamina.Problem as exc:
+        raise bt.SetupError(exc.error["message"]) from None
+    if not profiles:
+        raise bt.SetupError("即梦没有返回可用的图片或视频模型。")
+    return profiles, specs
+
+
+def api_models(keys, existing):
+    from sync import sync
+    tokens = dict(existing.get("tokens", {}))
+    for group in GROUPS:
+        if not tokens.get(group):
+            tokens[group] = secrets.token_urlsafe(36)
+    try:
+        info = sync(keys, tokens)
+    except Exception as exc:
+        raise bt.SetupError("APIJD 授权或模型同步失败，请核对密钥、网络或站方目录。" +
+                            " 错误类型 " + type(exc).__name__) from None
+    if not info.get("channels"):
+        raise bt.SetupError("当前 APIJD 密钥没有返回已适配且能定价的模型。")
+    if info.get("skipped"):
+        print("暂未适配或缺少报价的型号已跳过，共", len(info["skipped"]), "项。")
+    return info, {"keys": keys, "tokens": tokens}
+
+
+async def configure(root, state, change, check_only, stack):
+    settings_path = root / "settings.dpapi"
+    key_path = root / "apijd" / "accounts.dpapi"
+    cli = bt.find_cli()
+    client = credentials(state, change)
+    print("正在核对本机 BeefTV 连接…")
+    running = []
+    async with bt.workspace(cli, client) as call:
+        snapshot = await call("workspace_channel_list")
+        print("已连接 BeefTV。")
+        if check_only:
+            print("本机工作区共有", len(snapshot["channels"]), "个渠道。连接检查通过。")
+            return []
+        previous = protected_read(key_path)
+        sources, keys = choose_sources(state, previous, change)
+        ports = {"jimeng": 17891, "apijd": 17892}
+        listeners = {key: stack.enter_context(reserve(ports[key])) for key in sources}
+        channels, tokens, manifests = [], {}, []
+        profiles, specs, prices = {}, {}, {}
+        if "jimeng" in sources:
+            profiles, specs = member_models()
+            import bridge
+            channel = bt.jimeng_channel(profiles)
+            manifests.append(await bt.video_manifest(call))
+            channels.append(channel)
+            tokens[channel["id"]] = bridge.api.API_KEY
+            running.append(stack.enter_context(serving(bridge.server, listeners["jimeng"])))
+        if "apijd" in sources:
+            print("正在读取 APIJD 的授权模型及公开定价…")
+            info, account = api_models(keys, previous)
+            import station
+            manifests.append(info["manifest"])
+            channels.extend(info["channels"])
+            prices = info["rates"]
+            for channel in info["channels"]:
+                tokens[channel["id"]] = account["tokens"][channel["id"].removeprefix("apijd-")]
+            application = station.create_app(account, station.read_catalog())
+            running.append(stack.enter_context(serving(api_server(application), listeners["apijd"])))
+        package = build(root / "pricing", profiles, specs, prices)
+        state["sources"] = sources
+
+        def save():
+            protected_write(settings_path, state)
+
+        if "apijd" in sources:
+            protected_write(key_path, account)
+        await bt.install(call, channels, tokens, manifests, package, state, save)
+        save()
+        print("\n已同步至 BeefTV")
+        for channel in channels:
+            print("  " + channel["name"], len(channel["models"]), "个模型")
+    return running
+
+
+def launch():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--configure", action="store_true", help="选择渠道或更改连接")
+    parser.add_argument("--check", action="store_true", help="仅读取 BeefTV 连接状态")
+    args = parser.parse_args()
+    path = home()
+    with instance_lock(path), ExitStack() as stack:
+        state = protected_read(path / "settings.dpapi")
+        threads = asyncio.run(configure(path, state, args.configure, args.check, stack))
+        if args.check:
+            return
+        from scripts.update import notify
+        notify()
+        print("\n请在 BeefTV 的模型菜单选择对应渠道。生成期间请保持这个窗口打开。")
+        print("即梦会在生成前请求积分确认。APIJD 按你在中转站的账户结算。")
+        has_member = "jimeng" in state["sources"]
+        options = "P 打开即梦设置，" if has_member else ""
+        while all(t.is_alive() for t in threads):
+            answer = input("输入 " + options + "Q 退出本机服务  ").strip().lower()
+            if has_member and answer == "p":
+                import bridge
+                bridge.open_panel()
+            if answer == "q":
+                return
+        raise bt.SetupError("本机服务已停止，请重新启动。")
+
+
+if __name__ == "__main__":
+    try:
+        launch()
+    except bt.SetupError as error:
+        print("\n" + str(error))
+        sys.exit(1)
+    except (KeyboardInterrupt, EOFError):
+        print("\n正在退出。")
+    except Exception as error:
+        # Keep secrets out of CLI exception output even if upstream error bodies echo headers.
+        print("启动未完成。请检查 BeefTV 是否运行、即梦是否已登录，以及本机连接。")
+        print("错误类型", type(error).__name__)
+        sys.exit(1)

@@ -1,0 +1,331 @@
+{
+  "asOf": "2026-12-25",
+  "units": {
+    "dreamina_happywan": {
+      "first_last_frame/1080p": 21,
+      "first_last_frame/480p": 5,
+      "first_last_frame/720p": 10,
+      "m2v/1080p": 21,
+      "m2v/480p": 5,
+      "m2v/720p": 10,
+      "t2v/1080p": 21,
+      "t2v/480p": 5,
+      "t2v/720p": 10
+    },
+    "dreamina_happywan_prime": {
+      "first_last_frame/1080p": 31,
+      "first_last_frame/480p": 8,
+      "first_last_frame/4K": 64,
+      "first_last_frame/720p": 16,
+      "m2v/1080p": 31,
+      "m2v/480p": 8,
+      "m2v/4K": 64,
+      "m2v/720p": 16,
+      "t2v/1080p": 31,
+      "t2v/480p": 8,
+      "t2v/4K": 64,
+      "t2v/720p": 16
+    },
+    "dreamina_kling_45_preview": {
+      "first_last_frame/1080p": 36,
+      "t2v/1080p": 36
+    },
+    "dreamina_kling_45_preview_draft": {
+      "first_last_frame/480p": 12,
+      "t2v/480p": 12
+    },
+    "dreamina_vidu_q2": {
+      "first_last_frame/1080p": 121,
+      "first_last_frame/720p": 40,
+      "m2v/1080p": 121,
+      "m2v/720p": 40,
+      "t2v/1080p": 33,
+      "t2v/720p": 24
+    },
+    "dreamina_vidu_q3": {
+      "first_last_frame/1080p": 39,
+      "first_last_frame/720p": 33,
+      "m2v/1080p": 24,
+      "m2v/720p": 20,
+      "t2v/1080p": 39,
+      "t2v/720p": 33
+    },
+    "dreamina_vidu_q4": {
+      "first_last_frame/1080p": 31,
+      "first_last_frame/2K": 49,
+      "first_last_frame/4K": 100,
+      "first_last_frame/720p": 24,
+      "m2v/1080p": 31,
+      "m2v/2K": 49,
+      "m2v/4K": 100,
+      "m2v/720p": 24
+    },
+    "dreamina_yling_video_4": {
+      "first_last_frame/1080p": 38,
+      "first_last_frame/720p": 25,
+      "m2v/1080p": 38,
+      "m2v/720p": 25,
+      "t2v/1080p": 38,
+      "t2v/720p": 25
+    },
+    "happyhorse_1.0": {
+      "first_last_frame/1080p": 83,
+      "first_last_frame/720p": 47,
+      "m2v/1080p": 83,
+      "m2v/720p": 47,
+      "t2v/1080p": 83,
+      "t2v/720p": 47
+    },
+    "happyhorse_1.1": {
+      "first_last_frame/1080p": 18,
+      "first_last_frame/720p": 14,
+      "m2v/1080p": 18,
+      "m2v/720p": 14,
+      "t2v/1080p": 18,
+      "t2v/720p": 14
+    },
+    "high_aes_general_v50_flash": {
+      "i2i/1.5K": 3,
+      "i2i/2K": 3,
+      "i2i/4K": 5,
+      "t2i/1.5K": 3,
+      "t2i/2K": 3,
+      "t2i/4K": 5
+    },
+    "jimeng_smart_image_v1": {
+      "i2i/1K": 6,
+      "i2i/2K": 11,
+      "i2i/4K": 14,
+      "t2i/1K": 6,
+      "t2i/2K": 11,
+      "t2i/4K": 14
+    },
+    "jm_image_model_anycook": {
+      "i2i/2K": 1,
+      "i2i/4K": 2,
+      "t2i/2K": 1,
+      "t2i/4K": 2
+    },
+    "jm_image_model_gg_bp": {
+      "i2i/1K": 25,
+      "i2i/2K": 25,
+      "i2i/4K": 43,
+      "t2i/1K": 25,
+      "t2i/2K": 25,
+      "t2i/4K": 43
+    },
+    "jm_image_model_gg_bp_21": {
+      "i2i/1K": 9,
+      "i2i/2K": 13,
+      "i2i/4K": 26,
+      "t2i/1K": 9,
+      "t2i/2K": 13,
+      "t2i/4K": 26
+    },
+    "jm_image_model_gg_bp_3": {
+      "i2i/1K": 9,
+      "i2i/2K": 13,
+      "i2i/4K": 26,
+      "i2i/8K": 76,
+      "t2i/1K": 9,
+      "t2i/2K": 13,
+      "t2i/4K": 26,
+      "t2i/8K": 76
+    },
+    "jm_image_model_lib_26_f": {
+      "i2i/1K": 10,
+      "i2i/2K": 18,
+      "i2i/4K": 22,
+      "t2i/1K": 10,
+      "t2i/2K": 18,
+      "t2i/4K": 22
+    },
+    "jm_image_model_lib_26_s": {
+      "i2i/1K": 10,
+      "i2i/2K": 18,
+      "i2i/4K": 22,
+      "t2i/1K": 10,
+      "t2i/2K": 18,
+      "t2i/4K": 22
+    },
+    "jm_image_model_lib_f": {
+      "i2i/1K": 3,
+      "i2i/2K": 4,
+      "i2i/4K": 5,
+      "t2i/1K": 3,
+      "t2i/2K": 4,
+      "t2i/4K": 5
+    },
+    "jm_image_model_lib_s": {
+      "i2i/1K": 3,
+      "i2i/2K": 4,
+      "i2i/4K": 5,
+      "t2i/1K": 3,
+      "t2i/2K": 4,
+      "t2i/4K": 5
+    },
+    "jm_image_model_oa_it": {
+      "i2i/1K": 11,
+      "i2i/2K": 21,
+      "i2i/4K": 26,
+      "t2i/1K": 11,
+      "t2i/2K": 21,
+      "t2i/4K": 26
+    },
+    "jm_image_model_yc_mj82": {
+      "i2i/1K": 20,
+      "i2i/2K": 28,
+      "t2i/1K": 20,
+      "t2i/2K": 28
+    },
+    "pixverse_v7": {
+      "first_last_frame/1080p": 23,
+      "first_last_frame/2K": 39,
+      "first_last_frame/480p": 6,
+      "first_last_frame/720p": 12,
+      "m2v/1080p": 23,
+      "m2v/2K": 39,
+      "m2v/480p": 6,
+      "m2v/720p": 12,
+      "t2v/1080p": 23,
+      "t2v/2K": 39,
+      "t2v/480p": 6,
+      "t2v/720p": 12
+    },
+    "seedance_2.0_fast_vip": {
+      "first_last_frame/480p": 3,
+      "first_last_frame/720p": 6,
+      "m2v/480p": 3,
+      "m2v/720p": 6,
+      "t2v/480p": 3,
+      "t2v/720p": 6
+    },
+    "seedance_2.0_mini": {
+      "first_last_frame/480p": 5,
+      "first_last_frame/720p": 6,
+      "m2v/480p": 5,
+      "m2v/720p": 6,
+      "t2v/480p": 5,
+      "t2v/720p": 6
+    },
+    "seedance_2.0_vip": {
+      "first_last_frame/1080p": 25,
+      "first_last_frame/480p": 4,
+      "first_last_frame/4K": 80,
+      "first_last_frame/720p": 9,
+      "m2v/1080p": 25,
+      "m2v/480p": 4,
+      "m2v/4K": 80,
+      "m2v/720p": 9,
+      "t2v/1080p": 25,
+      "t2v/480p": 4,
+      "t2v/4K": 80,
+      "t2v/720p": 9
+    },
+    "seedance_2.5": {
+      "first_last_frame/1080p": 48,
+      "first_last_frame/480p": 12,
+      "first_last_frame/4K": 99,
+      "first_last_frame/720p": 20,
+      "m2v/1080p": 48,
+      "m2v/480p": 12,
+      "m2v/4K": 99,
+      "m2v/720p": 20,
+      "t2v/1080p": 48,
+      "t2v/480p": 12,
+      "t2v/4K": 99,
+      "t2v/720p": 20
+    },
+    "seedance_2.5_draft": {
+      "first_last_frame/480p": 9,
+      "m2v/480p": 9,
+      "t2v/480p": 9
+    },
+    "seedance_2.5_flash": {
+      "first_last_frame/480p": 7,
+      "first_last_frame/720p": 15,
+      "m2v/480p": 7,
+      "m2v/720p": 15,
+      "t2v/480p": 7,
+      "t2v/720p": 15
+    },
+    "seedance_2.6": {
+      "first_last_frame/1080p": 64,
+      "first_last_frame/4K": 99,
+      "first_last_frame/720p": 26,
+      "m2v/1080p": 64,
+      "m2v/4K": 99,
+      "m2v/720p": 26,
+      "t2v/1080p": 64,
+      "t2v/4K": 99,
+      "t2v/720p": 26
+    },
+    "seedance_2.6_flash": {
+      "first_last_frame/1080p": 18,
+      "first_last_frame/480p": 2,
+      "first_last_frame/720p": 7,
+      "m2v/1080p": 18,
+      "m2v/480p": 2,
+      "m2v/720p": 7,
+      "t2v/1080p": 18,
+      "t2v/480p": 2,
+      "t2v/720p": 7
+    },
+    "seedance_pro_fast": {
+      "first_last_frame/1080p": 4,
+      "first_last_frame/720p": 2,
+      "t2v/1080p": 4,
+      "t2v/720p": 2
+    },
+    "seedream_4.5": {
+      "i2i/2K": 3,
+      "i2i/4K": 4,
+      "t2i/2K": 3,
+      "t2i/4K": 4
+    },
+    "seedream_4.7": {
+      "i2i/1K": 1,
+      "i2i/2K": 1,
+      "i2i/4K": 2,
+      "t2i/1K": 1,
+      "t2i/2K": 1,
+      "t2i/4K": 2
+    },
+    "seedream_5.0_lite": {
+      "i2i/2K": 3,
+      "i2i/4K": 4,
+      "t2i/2K": 3,
+      "t2i/4K": 4
+    },
+    "seedream_5.0_pro": {
+      "i2i/1.5K": 5,
+      "i2i/4K": 12,
+      "t2i/1.5K": 5,
+      "t2i/4K": 12
+    },
+    "seedream_5.5": {
+      "i2i/1.5K": 4,
+      "i2i/2K": 6,
+      "i2i/3K": 14,
+      "t2i/1.5K": 4,
+      "t2i/2K": 6,
+      "t2i/3K": 14
+    },
+    "wan_3.0": {
+      "first_last_frame/1080p": 33,
+      "first_last_frame/720p": 14,
+      "m2v/1080p": 33,
+      "m2v/720p": 14,
+      "t2v/1080p": 33,
+      "t2v/720p": 14
+    },
+    "wan_3.0_prime": {
+      "first_last_frame/1080p": 66,
+      "first_last_frame/720p": 33,
+      "m2v/1080p": 66,
+      "m2v/720p": 33,
+      "t2v/1080p": 66,
+      "t2v/720p": 33
+    }
+  }
+}

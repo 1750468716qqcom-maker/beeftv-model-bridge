@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>即梦设置 · BeefTV</title>
+<style>
+*{box-sizing:border-box}
+:root {color-scheme:light;--ink:#152e33;--muted:#586e73;--line:#dce4e3;--green:#076559;--light:#e0f3ec}
+body{margin:0;color:var(--ink);background:#f4f6f5;font:15px/1.6 Inter,"Microsoft YaHei UI","PingFang SC",sans-serif}
+main{width:min(950px,94%);margin:0 auto;padding:46px 12px}
+header,.row,.logo,.switch,.field{display:flex;align-items:center;gap:12px}
+header,.row{justify-content:space-between}
+header{margin-bottom:26px}
+h1,h2,p{margin:0}
+h1{font-size:26px;letter-spacing:-.7px;font-weight:650}
+h2{font-size:19px;font-weight:650;letter-spacing:-.3px}
+.symbol{width:40px;height:40px;border-radius:13px;background:#076559;position:relative}
+.symbol:before,.symbol:after{content:"";position:absolute;width:18px;height:13px;transform:skewY(-16deg);
+  border:2px solid white;border-radius:4px;left:9px;top:14px}
+.symbol:after{top:8px;background:#076559;border-color:#a6f2ca}
+.status{font-size:13px;display:flex;gap:8px;align-items:center;color:var(--green)}
+.status:before{content:"";width:8px;height:8px;background:currentColor;border-radius:50%}
+.status.off{color:#7b807e}
+.cards{display:grid;grid-template-columns:minmax(0,1.18fr) minmax(0,1fr);gap:18px}
+section{background:white;border:1px solid var(--line);padding:26px;border-radius:18px;box-shadow:0 3px 5px #28443d03}
+small,label,p{font-size:13px;color:var(--muted)}
+label{display:block;margin:20px 0 6px}
+button,input,select{border-radius:9px;font:inherit;min-width:0;line-height:1.5}
+button{font-size:14px;cursor:pointer;border:1px solid var(--line);padding:9px 15px;
+  font-weight:550;color:var(--ink);background:white;white-space:nowrap}
+button:hover{background:#eef5f2}
+button:disabled{opacity:.5;cursor:default}
+input,select{padding:10px 12px;flex:1;width:100%;border:1px solid var(--line);font-variant-numeric:tabular-nums;background:#fff;color:var(--ink)}
+input[readonly]{font:14px/1.5 Consolas,monospace;background:#f7f9f8}
+button.main{color:#fff;border-color:var(--green);background:var(--green)}
+button.main:hover{background:#064e47}
+button.link{background:transparent;border:0;color:var(--green);padding:4px 0}
+a{color:var(--green);font-size:14px}
+.notice{font-size:13px;line-height:1.7;margin-top:14px;color:var(--muted);overflow-wrap:anywhere}
+#active{background:#f1f3f2;color:#4b5e5f;font-size:12px;padding:4px 10px;border-radius:20px}
+#active.on{background:var(--light);color:#005d4c}
+#balance{font-variant-numeric:tabular-nums}
+#left{font:600 38px/1.4 Inter,"Segoe UI",sans-serif;color:var(--green);letter-spacing:-1px;margin-right:8px}
+.ledger{padding:12px 0 14px;margin:8px 0;border-bottom:1px solid var(--line)}
+.ledger .row{margin-top:4px}
+#models{grid-column:1/-1}
+#models h2{margin-bottom:16px}
+.modelgrid{display:grid;grid-template-columns:1fr 1fr;gap:26px}
+.modelgrid label{margin:0 0 8px}
+.modelgrid select{font-family:Consolas,monospace;font-size:14px;padding:10px}
+.routes{margin-top:18px;border-top:1px solid var(--line);padding-top:14px}
+code{font-size:13px;color:#274c50;overflow-wrap:anywhere}
+footer{display:flex;align-items:flex-start;justify-content:space-between;gap:18px;margin-top:16px}
+footer button.link{color:#6b7477}
+#last{max-width:640px;overflow-wrap:anywhere;padding-top:4px}
+#toast{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);border-radius:10px;padding:11px 20px;
+  color:white;background:#18393c;max-width:94vw;font-size:14px;box-shadow:0 3px 12px #23343418}
+[hidden]{display:none!important}
+@media(max-width:800px){.cards,.modelgrid{grid-template-columns:1fr}.modelgrid{gap:16px}main{padding:20px 4px}section{padding:19px}h1{font-size:21px}}
+@media(max-width:420px){.field{gap:5px}input[readonly]{font-size:12px;padding:9px 5px}button{padding:8px 11px}.status{font-size:12px}}
+</style>
+<main>
+  <header>
+    <div class="logo"><span class="symbol" aria-hidden="true"></span><h1>即梦 · BeefTV</h1></div>
+    <span id="live" class="status off">正在连接</span>
+  </header>
+  <section id="gate"><h2 id="gateTitle">正在打开面板</h2><p id="gateText">请稍候…</p></section>
+  <div class="cards" id="settings" hidden>
+    <section>
+      <div class="row"><h2>画布连接</h2><button id="test" class="link">检查连接</button></div>
+      <label for="base">BeefTV 服务地址</label>
+      <div class="field"><input readonly id="base"><button data-copy="base">复制</button></div>
+      <label for="key">本机密钥（API Key）</label>
+      <div class="field"><input readonly value="••••••••••••••••••••" id="key"><button data-copy="key">复制</button></div>
+      <p class="notice">其他画布的通用 API 地址</p>
+      <div class="row"><code id="root"></code><button class="link" data-copy="root">复制地址</button></div>
+      <p id="check" class="notice" role="status"></p>
+    </section>
+    <section>
+      <div class="row"><h2>本次积分预算</h2><span id="active">生成已暂停</span></div>
+      <div class="ledger">
+        <div><span id="left">0</span><small>剩余可用预算</small></div>
+        <div class="row"><small id="spent">已预留 0</small><small id="balance"></small></div>
+      </div>
+      <form id="limitForm">
+        <label for="limit">所有接入画布共用的总上限（积分）</label>
+        <div class="field">
+          <input type="number" inputmode="numeric" required min="1" step="1" id="limit" placeholder="输入上限">
+          <button class="main" id="apply">启用生成</button>
+          <button type="button" id="pause" hidden>暂停</button>
+        </div>
+      </form>
+      <div class="row"><button class="link" id="ask">切换为 BeefTV 逐次确认</button></div>
+      <p class="notice">默认每次生成前弹窗确认。设置总上限后，预算内的任务按报价自动提交。重启服务恢复逐次确认。</p>
+    </section>
+    <section id="models">
+      <h2>模型与积分</h2>
+      <div class="modelgrid">
+        <div><label for="image">图片 · OpenAI 图片接口</label>
+          <div class="field"><select id="image" aria-label="图片模型"></select><button data-copy="image">复制</button></div></div>
+        <div><label for="video">视频 · 即梦会员</label>
+          <div class="field"><select id="video" aria-label="视频模型"></select><button data-copy="video">复制</button></div></div>
+      </div>
+      <p class="routes">模型列表来自本机即梦画布 CLI。积分受会员权益、素材和参数影响，提交前请核对即梦报价。</p>
+      <p class="notice">首次正式请求会在即梦个人空间创建「本机 API 创作」画布，保存草稿并查询报价。<a href="https://jimeng.jianying.com/tutorials/canvas-cli" rel="noreferrer" target="_blank">查看即梦说明</a></p>
+    </section>
+  </div>
+  <footer id="footer" hidden><div><p id="last"></p><a id="canvas" hidden rel="noreferrer" target="_blank">打开即梦画布</a></div>
+    <button class="link" id="stop">停止本机服务</button></footer>
+</main>
+<div id="toast" role="status" hidden></div>
+<script>
+const el = id => document.getElementById(id)
+let admin = sessionStorage.getItem("panel"), timer, toastTimer, apiKey
+const ticket = location.hash.slice(1)
+history.replaceState(null, "", "/")
+el("base").value = location.origin + "/beeftv/v1"
+el("root").textContent = location.origin + "/v1"
+
+function toast(message) {
+  el("toast").textContent = message
+  el("toast").hidden = false
+  clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => el("toast").hidden = true, 3800)
+}
+async function request(path, body, token = admin) {
+  const headers = {Authorization: "Bearer " + token}
+  const options = {headers}
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json"
+    options.method = "POST"
+    options.body = JSON.stringify(body)
+  }
+  const response = await fetch(path, {...options, cache:"no-store"})
+  const data = await response.json()
+  if (!response.ok) throw Error(data.error?.message || "连接失败，请重新打开面板。")
+  return data
+}
+function gate(title, text) {
+  clearInterval(timer)
+  el("settings").hidden = el("footer").hidden = true
+  el("gate").hidden = false
+  el("gateTitle").textContent = title
+  el("gateText").textContent = text
+  el("live").className = "status off"
+  el("live").textContent = "面板已关闭"
+}
+function render(state) {
+  const enabled = state.limit > state.reserved
+  el("left").textContent = Math.max(0, state.limit-state.reserved).toLocaleString()
+  el("spent").textContent = "已预留 " + state.reserved + (state.limit ? " / " + state.limit : "")
+  el("active").textContent = state.askEach ? "逐次确认" : enabled ? "预算内自动提交" : (state.limit ? "预算已用完" : "生成已暂停")
+  el("active").className = enabled || state.askEach ? "on" : ""
+  el("ask").hidden = state.askEach
+  el("spent").textContent = state.askEach ? "BeefTV 每次生成前确认报价" : el("spent").textContent
+  el("left").nextElementSibling.textContent = state.askEach ? "自动提交预算" : "剩余可用预算"
+  el("apply").textContent = enabled ? "更新上限" : "启用生成"
+  el("pause").hidden = !enabled && !state.askEach
+  el("last").textContent = state.last || "仅供本机画布使用"
+  if (state.canvas && new URL(state.canvas).hostname === "jimeng.jianying.com") {
+    el("canvas").href = state.canvas
+    el("canvas").hidden = false
+  }
+}
+async function refresh() {
+  try {render(await request("/panel/status"))}
+  catch {gate("面板连接已结束","重新打开即梦设置面板即可连接。")}
+}
+async function check() {
+  el("test").disabled = true
+  el("check").textContent = "正在读取即梦账号和模型…"
+  try {
+    const [account, catalog] = await Promise.all([
+      request("/panel/account"), request("/beeftv/v1/models", undefined, apiKey)
+    ])
+    el("balance").textContent = "账号可用 " + Number(account.credits).toLocaleString()
+    for (const kind of ["image","video"]) {
+      const choice = el(kind)
+      const previous = choice.value || (kind === "image" ? "seedream_5.5" : "seedance_2.5")
+      choice.replaceChildren()
+      for (const m of catalog.data.filter(m=>m.type === kind)) {
+        choice.add(new Option(m.display_name, m.id, false, m.id === previous))
+      }
+    }
+    el("check").textContent = (account.vip ? "即梦会员已连接" : "即梦账号已连接") +
+      " · 已读取 " + catalog.data.length + " 个模型"
+  } catch (e) {el("check").textContent = e.message}
+  finally {el("test").disabled = false}
+}
+el("test").onclick = check
+document.querySelectorAll("[data-copy]").forEach(button => button.onclick = async () => {
+  const id = button.dataset.copy
+  const value = id === "key" ? apiKey : el(id).value || el(id).textContent
+  if (!value) return toast("请先检查连接。")
+  try {await navigator.clipboard.writeText(value); toast(id === "key" ? "已复制本机密钥" : "已复制 " + value)}
+  catch {toast("请允许本机页面访问剪贴板。")}
+})
+async function setLimit(limit) {
+  try {
+    render(await request("/panel/budget", {limit}))
+    el("limit").value = ""
+    toast(limit ? "本次总上限已设为 " + limit + " 积分" : "已暂停新任务")
+  } catch (e) {toast(e.message)}
+}
+el("limitForm").onsubmit = e => {e.preventDefault();setLimit(Number(el("limit").value))}
+el("pause").onclick = () => setLimit(0)
+el("ask").onclick = async () => {
+  try { render(await request("/panel/budget", {askEach:true})) }
+  catch (e) { toast(e.message) }
+}
+el("stop").onclick = async () => {
+  try {
+    await request("/panel/stop", {})
+    gate("本机服务已停止","从本机启动器重新打开即梦服务。")
+  } catch (e) {toast(e.message)}
+}
+async function openPanel() {
+  try {
+    if (ticket) {
+      admin = (await request("/panel/session", {}, ticket)).token
+      sessionStorage.setItem("panel", admin)
+    }
+    if (!admin) return gate("请从电脑打开设置","从本机启动器打开即梦设置面板即可查看密钥和管理预算。")
+    apiKey = (await request("/panel/key")).key
+    el("live").textContent = "本机服务运行中"
+    el("live").className = "status"
+    el("gate").hidden = true
+    el("settings").hidden = el("footer").hidden = false
+    timer = setInterval(refresh, 6000)
+    await Promise.all([refresh(),check()])
+  } catch (e) {gate("请重新打开面板",e.message)}
+}
+openPanel()
+</script>
+</html>

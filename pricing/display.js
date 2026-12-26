@@ -1,0 +1,251 @@
+// The prompt slot owns one panel, including the separate full-screen editor.
+// Read the settings button's accessible summary after each committed change.
+function readPanel(anchor) {
+    const root = anchor.closest('.canvas-node-composer-type');
+    if (!root) return null;
+    const trigger = root.querySelector('.canvas-generation-settings-trigger');
+    const summary = trigger?.getAttribute('aria-label') || trigger?.textContent || '';
+    const label = root.querySelector('.canvas-node-composer-model .canvas-model-picker-label');
+    const submit = root.querySelector('.canvas-node-composer-submit')?.parentElement;
+    const menu = label?.querySelector('.truncate')?.textContent || '';
+    const popupId = trigger?.getAttribute('aria-controls');
+    const popup = popupId && document.getElementById(popupId);
+    const allReferences = Boolean(root.querySelector('[aria-label="全能参考模式"][aria-pressed="true"]'));
+    const refs = Array.from(root.querySelectorAll('[data-reference-chip]'), chip => {
+        const name = chip.dataset.referenceLabel || '';
+        const nodeId = chip.dataset.referenceNodeId;
+        const videoToggle = chip.querySelector('[data-reference-video-audio-only]');
+        const audioOnly = videoToggle?.dataset.referenceVideoAudioOnly==='true';
+        let kind = 'unknown';
+        if (audioOnly || /^(音频|音效|声音|audio)/i.test(name)) kind='audio';
+        else if (videoToggle || /^(视频|影片|video)/i.test(name)) kind='video';
+        else if (/^(图|参考图|角色|主体|场景|道具|image|character)/i.test(name)) kind='image';
+        return {nodeId, kind, source:chip.dataset.referenceId, title:chip.dataset.referenceTitle};
+    });
+    const key = JSON.stringify([summary, menu, allReferences, refs, popupId]);
+    return {root, label, submit, menu, summary, key, allReferences, refs,
+            popup:popup?.hasAttribute('data-canvas-settings-popover') ? popup : null};
+}
+
+function collectInputs(props, panel, saved, voiceSeconds) {
+    const fields = summaryValues(panel.summary, props.nodeType);
+    const own = saved.get(props.nodeId) || {};
+    const current = !own.model || own.model===props.model;
+    let imageCount=0, videos=0, audios=0, refSeconds=0, unknownDuration=false, unverified=false;
+    for (const item of panel.refs) {
+        const ref = saved.get(item.nodeId);
+        const kind = item.kind==='unknown' ? ref?.type : item.kind;
+        if (kind==='image' || kind==='character') imageCount++;
+        else if (kind==='audio') audios++;
+        else if (kind==='video') {
+            videos++;
+            if (ref?.durationMs>0) refSeconds+=ref.durationMs/1000;
+            else unknownDuration=true;
+        } else if (!kind) unverified=true;
+    }
+    const images = Math.max(imageCount,props.referenceImages?.length || 0);
+    if (!panel.summary && current) {
+        fields.seconds = Number(own.seconds) || undefined;
+        fields.resolution = resolutionId(props.nodeType==='video' ? own.vquality : own.quality);
+        fields.count = Number(own.count) || undefined;
+    }
+    return {...fields, images, videos, audios, refSeconds:unknownDuration ? null : round(refSeconds),
+            unverified: unverified && images<panel.refs.length, allReferences:panel.allReferences,
+            ratio:fields.ratio || props.aspectRatio || own.size, voiceSeconds,
+            characters:props.nodeType==='audio' ? Array.from((props.prompt || '').trim()).length : 0,
+            chineseSpeech:props.nodeType==='audio' && /[\u3400-\u9fff]/.test(props.prompt || '')};
+}
+
+function selectedModel(value, kind) {
+    const parts = String(value || '').split('::');
+    if (parts.length>2) return null;
+    const id = parts.at(-1);
+    const rule = Object.hasOwn(rates,id) && rates[id];
+    if (!rule || rule.kind!==kind || (parts.length===2 && parts[0]!==rule.channel)) return null;
+    return rule;
+}
+
+const css = [
+    '.canvas-node-composer-actions .bt-estimate{order:-1;margin-right:6px;flex-shrink:0}',
+    '.bt-estimate{font:inherit;font-weight:600;font-size:var(--canvas-composer-ui-fs,12px);font-variant-numeric:tabular-nums;cursor:pointer;white-space:nowrap;line-height:1.3;padding:4px 8px;border-radius:7px;border:1px solid color-mix(in srgb,currentColor 15%,transparent);background:color-mix(in srgb,#14b8a6 13%,transparent);color:inherit}',
+    '.bt-estimate[data-pending]{background:color-mix(in srgb,#e9ae40 16%,transparent)}',
+    '.bt-estimate:focus-visible,.bt-estimate:hover{outline:1px solid currentColor;outline-offset:1px}',
+    '.bt-estimate-detail{position:fixed;box-sizing:border-box;z-index:2147483600;max-width:calc(100vw - 24px);width:315px;border-radius:12px;box-shadow:0 10px 38px #08172c33;padding:14px;line-height:1.55;font-size:13px;font-weight:400;white-space:normal;overflow-wrap:anywhere;color:inherit;border:1px solid color-mix(in srgb,currentColor 18%,transparent);text-align:left}',
+    '.bt-estimate-detail small{display:block;line-height:1.6;font-size:12px;opacity:.8;margin-top:6px}',
+    '.bt-estimate-total{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;font-variant-numeric:tabular-nums}',
+    '.bt-estimate-total strong{font-size:14px;font-weight:650}',
+    '.bt-estimate-formula{margin-top:5px;line-height:1.45;font-size:12px;white-space:normal;font-variant-numeric:tabular-nums}',
+    '.bt-estimate-foot{position:sticky;bottom:-12px;z-index:2;border-top:1px solid color-mix(in srgb,currentColor 15%,transparent);padding:10px 0 8px;margin:10px 0 -8px;font-size:12px;background:inherit;color:inherit}',
+    '.bt-estimate-detail input{margin:0 4px;padding:3px 6px;width:80px;border-radius:5px;border:1px solid currentColor;color:inherit;background:transparent}',
+    '.canvas-model-picker-label:has(> .bt-cost-model) > .truncate{display:none}',
+    '.bt-cost-model{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}',
+].join('\n');
+
+function panelColor(root) {
+    let node=root;
+    while (node) {
+        const color = window.getComputedStyle(node).backgroundColor;
+        if (color && color!=='rgba(0, 0, 0, 0)' && color!=='transparent') return color;
+        node=node.parentElement;
+    }
+    return 'Canvas';
+}
+
+export function activate(host) {
+    const {createElement:h,Fragment,useRef,useState,useLayoutEffect,useEffect}=host.React;
+    const portal=host.ReactDOM?.createPortal;
+    const style = document.createElement('style');
+    style.textContent=css;
+    document.head.appendChild(style);
+
+    function Price({quote,origin}) {
+        return h(Fragment,null,
+            h('div',{className:'bt-estimate-total'},h('span',null,origin),h('strong',null,quote.label)),
+            h('div',{className:'bt-estimate-formula'},quote.formula));
+    }
+
+    function Details({anchor,quote,rule,onClose,voiceSeconds,onSeconds}) {
+        const inside=useRef(null);
+        useLayoutEffect(()=>{
+            const node=inside.current;
+            const position=()=>{
+                const r=anchor.getBoundingClientRect();
+                const w=node.offsetWidth, height=node.offsetHeight;
+                node.style.left=Math.max(12,Math.min(r.right-w,window.innerWidth-w-12))+'px';
+                const top=r.top>height+16 ? r.top-height-8 : r.bottom+8;
+                node.style.top=Math.max(12,Math.min(top,window.innerHeight-height-12))+'px';
+            };
+            function outside(event) {
+                if (!node.contains(event.target) && !anchor.contains(event.target)) onClose();
+            }
+            function key(event) {
+                if (event.key==='Escape') {
+                    event.stopPropagation();
+                    onClose();
+                    anchor.focus();
+                }
+            }
+            position();
+            window.addEventListener('resize',position);
+            window.addEventListener('scroll',position,true);
+            document.addEventListener('pointerdown',outside,true);
+            document.addEventListener('keydown',key,true);
+            return ()=>{
+                window.removeEventListener('resize',position);
+                window.removeEventListener('scroll',position,true);
+                document.removeEventListener('pointerdown',outside,true);
+                document.removeEventListener('keydown',key,true);
+            };
+        },[anchor,onClose,quote.label]);
+        const root=anchor.closest('.canvas-node-composer-type');
+        return h('div',{className:'bt-estimate-detail',role:'dialog','aria-label':'预计费用明细',ref:inside,
+            style:{background:panelColor(root),color:getComputedStyle(anchor).color},'data-canvas-no-drag':'',
+            onPointerDown:e=>e.stopPropagation(),onClick:e=>e.stopPropagation()},
+            h(Price,{quote,origin:rule.supplier}),
+            h('small',null,[rule.name,quote.context].filter(Boolean).join(' · ')),
+            rule.actualOutput && h('label',{style:{display:'block',marginTop:9}},'预计成品',
+                h('input',{type:'number',min:0.1,max:86400,step:0.1,value:voiceSeconds,
+                    placeholder:'秒数','aria-label':'预计成品秒数',onChange:e=>onSeconds(e.target.value)}),'秒'),
+            quote.note && h('small',null,quote.note),
+            rule.supplier==='APIJD' && h('small',null,'计价表构建于 '+rateDate+'，最终费用以实际结算为准。'));
+    }
+
+    function ComposerCost(props) {
+        const rule=selectedModel(props.model,props.nodeType);
+        if (!rule) return null;
+        return h(SelectedCost,{key:props.nodeId+'|'+props.model,rule,props});
+    }
+
+    function SelectedCost({rule,props}) {
+        const anchor=useRef(null);
+        const priceButton=useRef(null);
+        const [panel,setPanel]=useState(null);
+        const [saved,setSaved]=useState({key:'',nodes:new Map()});
+        const [open,setOpen]=useState(false);
+        const [voiceSeconds,setSeconds]=useState('');
+        const canvasId=host.context?.getCanvasId?.();
+        useLayoutEffect(()=>{
+            const root=anchor.current?.closest('.canvas-node-composer-type');
+            if (!root) return;
+            let previous;
+            const read=()=>{
+                if (!anchor.current) return;
+                const next=readPanel(anchor.current);
+                if (next && (next.key!==previous?.key || next.label!==previous?.label || next.popup!==previous?.popup || next.submit!==previous?.submit)) {
+                    previous=next;
+                    setPanel(next);
+                }
+            };
+            read();
+            const observer=new MutationObserver(read);
+            observer.observe(root,{subtree:true,childList:true,attributes:true,
+                attributeFilter:['aria-label','aria-controls','aria-pressed','data-reference-id','data-reference-video-audio-only']});
+            return ()=>observer.disconnect();
+        },[]);
+
+        const keys=Array.from(new Set((panel?.refs || []).filter(r=>r.kind==='video' || r.kind==='unknown')
+                    .map(r=>r.nodeId).filter(Boolean)));
+        if (panel && !panel.summary && props.nodeType!=='audio') keys.push(props.nodeId);
+        const refKey=JSON.stringify([canvasId,keys,panel?.refs.map(ref=>[ref.source,ref.title])]);
+        useEffect(()=>{
+            if (!keys.length || !canvasId || !host.ops) return;
+            let stopped=false, timer;
+            async function read(attempt) {
+                const nodes=new Map();
+                try {
+                    const data=await host.ops.call('canvas.nodes.get',{canvasId,nodeIds:keys});
+                    if (stopped) return;
+                    for (const node of data?.nodes || []) {
+                        const m=node.metadata || {};
+                        nodes.set(node.id,{type:node.type,durationMs:Number(m.durationMs || m.video?.durationMs),
+                            model:m.model,quality:m.quality,vquality:m.vquality,seconds:m.seconds,count:m.count,size:m.size});
+                    }
+                    setSaved({key:refKey,nodes});
+                } catch {
+                    if (stopped) return;
+                }
+                const incomplete=keys.some(id=>!nodes.has(id) || (id!==props.nodeId && nodes.get(id).type==='video' && !nodes.get(id).durationMs));
+                if (incomplete && attempt<3) timer=setTimeout(()=>read(attempt+1),900*(attempt+1));
+            }
+            read(0);
+            // A linked source can finish a new generation without changing its node ID.
+            const off=host.events?.on('generation.completed',({nodeId})=>{
+                if (keys.includes(nodeId)) {
+                    clearTimeout(timer);
+                    timer=setTimeout(()=>read(0),600);
+                }
+            });
+            return ()=>{stopped=true;clearTimeout(timer);off?.();};
+        },[refKey]);
+        const knownChannel=props.model.includes('::') || panel?.menu===rule.menu;
+        if (!panel || !knownChannel) return h('span',{ref:anchor,hidden:true});
+        const input=collectInputs(props,panel,saved.key===refKey ? saved.nodes : new Map(),Number(voiceSeconds)>0 ? Number(voiceSeconds) : undefined);
+        let quote=estimate(rule,input);
+        if (input.unverified) quote=unavailable('待确认参考素材','正在读取本节点的参考素材类型');
+        if (!panel.summary && props.nodeType!=='audio' && keys.length && saved.key!==refKey) {
+            quote=unavailable('正在核价','正在读取当前节点的设置');
+        }
+        const explanation=[rule.supplier+' · '+rule.name,quote.context,quote.formula,quote.note].filter(Boolean).join('\n');
+        const caption = [quote.context,rule.supplier].filter(Boolean).join(' · ');
+        const badge=h('button',{ref:priceButton,type:'button',className:'bt-estimate','aria-live':'polite','aria-atomic':true,
+                'data-pending':quote.pending || quote.partial || quote.needsReview ? 'yes' : undefined,
+                'aria-label':quote.label+'，查看费用明细','aria-expanded':open,title:explanation,
+                onClick:e=>{e.stopPropagation();setOpen(value=>!value);}},quote.label);
+        return h(Fragment,null,
+            h('span',{ref:anchor,hidden:true}),
+            panel.submit && portal ? portal(badge,panel.submit) : badge,
+            open && portal && priceButton.current && portal(h(Details,{anchor:priceButton.current,quote,rule,
+                onClose:()=>setOpen(false),voiceSeconds,onSeconds:setSeconds}),document.body),
+            panel.popup && portal && portal(h('div',{className:'bt-estimate-foot','aria-live':'polite',title:explanation},
+                h(Price,{quote,origin:caption}),
+                quote.needsReview && h('div',{className:'bt-estimate-formula'},'站方说明与计费公式有差异，按公式估算。')),panel.popup),
+            panel.label && portal && panel.menu===rule.menu && portal(
+                h('span',{className:'bt-cost-model'},rule.name),panel.label)
+        );
+    }
+
+    const detach=host.contribute('canvas.promptActions',{
+        id:'cost-for-selection',label:'费用预估',nodeTypes:['image','video','audio'],order:-80,component:ComposerCost
+    });
+    return ()=>{detach?.();style.remove();};
+}
