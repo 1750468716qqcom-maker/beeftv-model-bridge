@@ -21,12 +21,13 @@ from starlette.datastructures import UploadFile
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from catalog import discover
-from dreamina import DATA, DEFAULTS, MAX_REFERENCES, Problem, Reference, call, default_resolution, models
+from dreamina import (DATA, DEFAULTS, MAX_REFERENCES, MEDIA_LIMITS, Problem, Reference, call,
+                      choose_mode, default_resolution, models)
 from jobs import Session, poll, read_job, record
 
 PORT = 17891
 BASE = f"http://127.0.0.1:{PORT}"
-MAX_BODY = 64 * 1024 * 1024
+MAX_BODY = 192 * 1024 * 1024
 session = Session()
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(CORSMiddleware, allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?",
@@ -63,6 +64,11 @@ beef = APIRouter(prefix="/beeftv/v1", dependencies=[Depends(authorize)])
 
 @app.exception_handler(Problem)
 async def problem_response(request, exc):
+    if request.url.path.startswith("/beeftv/") and exc.error.get("code") == "declined":
+        return JSONResponse({"error": {"code": "request_cancelled", "reason": "declined",
+                             "message": "即梦积分确认已取消或超时，保留草稿，未启动生成。"}}, status_code=403)
+    if request.url.path.startswith("/beeftv/") and exc.error.get("code") in ("account_changed", "insufficient_credits"):
+        return JSONResponse({"error": {"code": exc.error["code"], "message": exc.error["message"]}}, status_code=403)
     return JSONResponse({"error": exc.error}, status_code=exc.status)
 
 
@@ -91,6 +97,8 @@ def model_info(model, profile):
             "capabilities": {"protocol": "openai-images-edit" if image else "openai-videos",
                              "supported_modes": modes,
                              "max_input_images": config["references"]["maxImages"],
+                             "max_input_videos": config["references"].get("maxVideos", 0),
+                             "max_input_audios": config["references"].get("maxAudios", 0),
                              "image_edits": "i2i" in names, "first_frame": "first_last_frame" in names,
                              "reference_images": "i2i" in names or "m2v" in names}}
 
@@ -120,9 +128,10 @@ def beef_models():
                         "duration_seconds": str(rule["default"])}
         refs = config["references"]
         item.update(model_type=item["type"], display_name=profile["displayName"],
-                    supported_endpoint_types=["image-generation" if image else profile["protocol"]],
+                    supported_endpoint_types=[profile["protocol"]],
                     input_modalities=profile["inputModalities"], supports_images=bool(refs["maxImages"]),
                     min_images=refs.get("minImages", 0), max_images=refs["maxImages"],
+                    max_videos=refs.get("maxVideos", 0), max_audios=refs.get("maxAudios", 0),
                     default_parameters=defaults,
                     options={name: [{"label": str(v), "value": str(v)} for v in values]
                              for name, values in options.items()})
@@ -249,16 +258,23 @@ def beef_image_size(body, spec, flags, quality):
 
 def beef_video_roles(refs, modes, operation):
     if not refs:
+        if operation in ("reference_to_video", "audio_to_video", "video_to_video", "image_to_video"):
+            raise Problem("未收到参考素材，请核对视频节点连线和参考模式。")
         return
     roles = [r.role for r in refs]
     has_multi = any(m["name"] == "m2v" for m in modes)
-    if operation == "reference_to_video":
+    mixed = any(r.kind != "image" for r in refs)
+    if operation == "audio_to_video" and not any(r.kind == "audio" for r in refs):
+        raise Problem("音频生视频需要参考音频。")
+    if operation == "video_to_video" and not any(r.kind == "video" for r in refs):
+        raise Problem("视频参考模式需要参考视频。")
+    if mixed or operation == "reference_to_video":
         if not has_multi:
             raise Problem("该视频模型仅支持首帧或首尾帧输入，请切换参考模式。")
         if any(role in ("first_frame", "last_frame") for role in roles):
             raise Problem("全能参考不能混用显式首尾帧，请核对参考模式。")
         for ref in refs:
-            ref.role = "reference_image"
+            ref.role = "reference_" + ref.kind
         return
     if roles == ["last_frame", "first_frame"]:
         refs.reverse()
@@ -280,7 +296,12 @@ def beef_video_roles(refs, modes, operation):
 def beef_video_input(body, item, refs, resolution):
     modes = item["modes"]
     beef_video_roles(refs, modes, body.get("operation"))
-    flags = {f["flag"]: f for f in modes[0]["flags"]}
+    mode = choose_mode("video", refs or [])
+    selected = next((m for m in modes if m["name"] == mode and
+                     m["references"]["min"] <= len(refs or []) <= m["references"]["max"]), None)
+    if selected is None:
+        raise Problem("请核对当前视频模型的参考模式和素材数量。")
+    flags = {f["flag"]: f for f in selected["flags"]}
     allowed = flags["--ratio"]["values"]
     metadata = body.get("metadata") or {}
     body["duration"] = next((body[k] for k in ("seconds", "duration", "duration_seconds")
@@ -339,27 +360,59 @@ def beef_input(body, kind, refs=None):
     beef_image_size(body, spec, flags, quality)
 
 
-def append_ref(refs, entry):
-    if isinstance(entry, str):
-        refs.append(Reference(entry))
+MEDIA_FIELDS = {
+    "image": "image", "image[]": "image", "image_url": "image", "input_reference": "image",
+    "images": "image", "reference_images": "image", "videos": "video", "reference_videos": "video",
+    "audios": "audio", "reference_audios": "audio", "content": None,
+}
+
+
+def append_ref(refs, entry, field="content"):
+    if len(refs) >= MAX_REFERENCES:
+        raise Problem(f"每次最多接收 {MAX_REFERENCES} 份参考素材。")
+    kind = MEDIA_FIELDS[field]
+    info = entry if isinstance(entry, dict) else {}
+    declared = info.get("type") or info.get("kind")
+    if declared:
+        if not isinstance(declared, str):
+            raise Problem("参考素材类型无效。")
+        declared = declared.removesuffix("_url")
+        if declared not in MEDIA_LIMITS or (kind and kind != declared):
+            raise Problem("参考素材类型与字段不一致。")
+        kind = declared
+    kind = kind or "image"
+    url = info.get(kind + "_url", info.get("url", entry))
+    if isinstance(url, dict):
+        url = url.get("url")
+    role = info.get("role") or ("reference_" + kind if field.startswith("reference_") else "")
+    refs.append(Reference(url, role, kind, info.get("order"), info.get("durationMs")))
+
+
+def order_refs(refs):
+    # BeefTV numbers each media kind from zero. Other callers can send a global ordering.
+    orders = [ref.order for ref in refs if ref.order is not None]
+    if not orders:
         return
-    if not isinstance(entry, dict) or entry.get("type", "image_url") != "image_url":
-        raise Problem("参考素材限图片。")
-    url = entry.get("image_url", entry.get("url"))
-    url = url.get("url") if isinstance(url, dict) else url
-    refs.append(Reference(url, entry.get("role", "")))
+    if len(orders) == len(set(orders)):
+        refs.sort(key=lambda ref: (ref.order is None, ref.order))
+        return
+    for kind in MEDIA_LIMITS:
+        positions = [i for i, ref in enumerate(refs) if ref.kind == kind]
+        group = sorted((refs[i] for i in positions), key=lambda ref: (ref.order is None, ref.order))
+        for index, ref in zip(positions, group):
+            refs[index] = ref
 
 
 async def parse_input(request):
     mime = request.headers.get("content-type", "").split(";")[0].strip().lower()
     length = request.headers.get("content-length", "")
     if length.isdecimal() and int(length) > MAX_BODY:
-        raise Problem("请求总量含编码后参考图超过 64 MiB，请压缩或减少图片。", 413)
+        raise Problem("请求总量含编码后参考素材超过 192 MiB，请压缩或减少素材。", 413)
     # Bound chunked bodies too, before handing multipart data to the parser.
     data = bytearray()
     async for chunk in request.stream():
         if len(data) + len(chunk) > MAX_BODY:
-            raise Problem("请求总量含编码后参考图超过 64 MiB，请压缩或减少图片。", 413)
+            raise Problem("请求总量含编码后参考素材超过 192 MiB，请压缩或减少素材。", 413)
         data.extend(chunk)
     refs = []
     if mime == "application/json":
@@ -367,6 +420,7 @@ async def parse_input(request):
             body = json.loads(data)
         except (ValueError, RecursionError):
             raise Problem("请检查请求 JSON 格式。") from None
+        data.clear()
         if not isinstance(body, dict):
             raise Problem("请求体应为 JSON 对象。")
     elif mime == "multipart/form-data":
@@ -376,12 +430,12 @@ async def parse_input(request):
         async with Request(request.scope, receive).form(max_files=MAX_REFERENCES, max_fields=45) as form:
             for name, value in form.multi_items():
                 if isinstance(value, UploadFile):
-                    if name not in ("image", "image[]", "input_reference", "reference_images"):
-                        raise Problem("图片字段应为 image、image[]、input_reference 或 reference_images。")
-                    role = "reference_image" if name == "reference_images" else ""
-                    refs.append(Reference(await value.read(), role))
-                elif name == "reference_images":
-                    refs.append(Reference(value, "reference_image"))
+                    kind = MEDIA_FIELDS.get(name)
+                    if not kind:
+                        raise Problem("请使用 images、videos 或 audios 等参考素材字段。")
+                    append_ref(refs, await value.read(MEDIA_LIMITS[kind] + 1), name)
+                elif name in MEDIA_FIELDS:
+                    append_ref(refs, value, name)
                 else:
                     body[name] = value
         if "metadata" in body:
@@ -394,20 +448,17 @@ async def parse_input(request):
     metadata = body.get("metadata") or {}
     if not isinstance(metadata, dict):
         raise Problem("metadata 应为对象。")
-    if "reference_images" in body:
-        entries = body["reference_images"]
-        for image in (entries if isinstance(entries, list) else [entries]):
-            refs.append(Reference(image, "reference_image"))
-    for key in ("image", "image[]", "images", "image_url", "input_reference", "content"):
-        if key in body and body[key] is not None:
-            entry = body[key]
+    for key in MEDIA_FIELDS:
+        entry = body.pop(key, None)
+        if entry is not None:
             for item in (entry if isinstance(entry, list) else [entry]):
-                append_ref(refs, item)
-    contents = metadata.get("content", [])
+                append_ref(refs, item, key)
+    contents = metadata.pop("content", [])
     if not isinstance(contents, list):
         raise Problem("metadata.content 应为数组。")
     for item in contents:
         append_ref(refs, item)
+    order_refs(refs)
     return body, refs
 
 
@@ -426,8 +477,8 @@ async def submit(request, kind):
     job = await run_in_threadpool(session.submit, kind, body, refs, idem, dry, through_beef)
     if dry:
         return job
-    if kind == "video":
-        return beef_video_report(job) if through_beef else report(job)
+    if kind == "video" or request.url.path.endswith("/image/generations"):
+        return beef_report(job) if through_beef else report(job)
     try:
         job = await run_in_threadpool(observe, job, True)
         if through_beef and job["status"] in ("queued", "in_progress"):
@@ -435,7 +486,7 @@ async def submit(request, kind):
         if job["status"] == "failed":
             failure = job.get("error") or {}
             raise Problem(failure.get("message") or "图片生成失败，请查看即梦画布。",
-                          400, failure.get("code", "generation_failed"))
+                          400, failure.get("code", "generation_failed"), serviceCode=failure.get("serviceCode"))
         if job["status"] != "completed":
             return JSONResponse(report(job), status_code=202)
         if body.get("response_format", "b64_json") == "url":
@@ -446,12 +497,13 @@ async def submit(request, kind):
             results.append({"b64_json": base64.b64encode(raw).decode("ascii")})
         return {"created": job["created"], "id": job["id"], "data": results}
     except Problem as exc:
-        exc.error.update(id=job["id"], status_url=f"/v1/jobs/{job['id']}")
+        exc.error.update(id=job["id"], task_id=job["id"], status_url=f"/v1/jobs/{job['id']}")
         raise
 
 
 @v1.post("/images/generations")
 @v1.post("/images/edits")
+@beef.post("/image/generations")
 @beef.post("/images/generations")
 @beef.post("/images/edits")
 async def images(request: Request):
@@ -503,23 +555,25 @@ def status(job_id: UUID):
     return report(observe(read_job(job_id)))
 
 
-def beef_video_report(job):
+def beef_report(job):
     result = report(job)
     result["task_id"] = job["id"]
     result["status"] = {"completed": "succeeded", "in_progress": "running",
                         "queued": "pending", "unknown": "pending"}.get(job["status"], job["status"])
-    result["data"] = [{"url": result["video_url"]}] if "video_url" in result else []
+    if "video_url" in result:
+        result["data"] = [{"url": result["video_url"]}]
+    result.setdefault("data", [])
     if result.get("error"):
         result["message"] = result["error"]["message"]
     return result
 
 
-@beef.get("/video/generations/{job_id}")
-def beef_video_status(job_id: UUID):
+@beef.get("/{kind}/generations/{job_id}")
+def beef_status(kind: str, job_id: UUID):
     job = read_job(job_id)
-    if job["kind"] != "video":
-        raise Problem("找不到此视频。", 404)
-    return beef_video_report(observe(job))
+    if kind not in ("image", "video") or job["kind"] != kind:
+        raise Problem("找不到此任务。", 404)
+    return beef_report(observe(job))
 
 
 def download(job, index, folder):

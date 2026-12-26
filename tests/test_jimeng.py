@@ -85,7 +85,7 @@ class JimengTests(unittest.TestCase):
         self.assertEqual(set(profiles), {"sample_image", "sample_video", "frame_only"})
         self.assertEqual(set(profiles), set(specs))
         self.assertEqual(profiles["sample_image"]["displayName"], "图片示例")
-        self.assertEqual(profiles["sample_image"]["protocol"], "openai-image")
+        self.assertEqual(profiles["sample_image"]["protocol"], "custom-jimeng-member-image")
         self.assertEqual(profiles["sample_video"]["protocol"], "custom-jimeng-member-video")
         image = profiles["sample_image"]["capabilityConfig"]["image"]
         self.assertEqual(image["size"]["parameter"], "aspect_ratio")
@@ -93,8 +93,41 @@ class JimengTests(unittest.TestCase):
         video = profiles["sample_video"]["capabilityConfig"]["video"]
         refs = video["operationReferences"]
         self.assertEqual(refs["image_to_video"]["maxImages"], 2)
-        self.assertEqual(refs["reference_to_video"]["maxImages"], 30)
+        self.assertEqual(refs["reference_to_video"]["maxImages"], 50)
+        self.assertEqual(refs["reference_to_video"]["minImages"], 1)
         self.assertEqual(profiles["frame_only"]["capabilityConfig"]["video"]["references"]["minImages"], 1)
+
+    def test_video_profiles_distinguish_mixed_references_from_audio_alone(self):
+        mixed = mode("m2v", 1, 12)
+        refs = mixed["references"]
+        refs["types"] = [{"mediaType": kind, "min": 0, "max": count}
+                         for kind, count in [("image", 9), ("video", 3), ("audio", 3)]]
+        model = {"type": "video", "model": "mixed", "modes": [mode("first_last_frame", 1, 1),
+                                                              mode("t2v"), mixed]}
+        refs["requireAnyOfTypes"] = ["image", "video"]
+        profile = self.catalog.profile(model, {})
+        self.assertEqual(profile["inputModalities"], ["text", "image", "video", "audio"])
+        self.assertEqual(profile["referenceMediaTransport"], {k: "inline" for k in ("image", "video", "audio")})
+        video = profile["capabilityConfig"]["video"]
+        self.assertNotIn("audio_to_video", video["operations"])
+        self.assertEqual(video["references"]["maxVideoBytes"], self.dreamina.MAX_VIDEO_BYTES)
+        self.assertEqual(video["references"]["maxAudioBytes"], self.dreamina.MAX_AUDIO_BYTES)
+        self.assertEqual(video["operationReferences"]["image_to_video"]["maxAudios"], 0)
+        self.assertEqual(video["operationReferences"]["reference_to_video"],
+                         {"minImages": 0, "maxImages": 9, "maxVideos": 3, "maxAudios": 3})
+        self.assertIn("合计最多 12", profile["description"])
+
+        refs["requireAnyOfTypes"].append("audio")
+        video = self.catalog.profile(model, {})["capabilityConfig"]["video"]
+        self.assertIn("audio_to_video", video["operations"])
+        self.assertEqual(video["operationReferences"]["audio_to_video"],
+                         {"minImages": 0, "maxImages": 0, "maxVideos": 0, "maxAudios": 3})
+        refs["requireAnyOfTypes"] = ["image"]
+        refs["types"].pop(1)
+        profile = self.catalog.profile(model, {})
+        self.assertNotIn("video", profile["inputModalities"])
+        video = profile["capabilityConfig"]["video"]
+        self.assertEqual(video["operationReferences"]["reference_to_video"]["minImages"], 1)
 
     def test_local_estimates_never_limit_available_models(self):
         path = self.dreamina.DATA / "prices.json"
@@ -195,7 +228,33 @@ class JimengTests(unittest.TestCase):
             reply = client.post("/beeftv/v1/images/generations", json={"model": "sample_image", "prompt": "白云"})
             self.assertEqual(reply.status_code, 400)
             self.assertIn("20102", reply.json()["error"]["message"])
-        self.assertEqual(self.api.beef_video_report(dict(job, kind="video"))["message"], job["error"]["message"])
+        self.assertEqual(self.api.beef_report(dict(job, kind="video"))["message"], job["error"]["message"])
+
+    def test_recover_outcome_from_original_node_without_resubmitting(self):
+        for kind in ("image", "video"):
+            job = {"id": self.dreamina.uid(), "project": "project", "node": "node", "kind": kind,
+                   "model": "sample_" + kind, "count": 1, "status": "queued"}
+            self.jobs.record(job)
+            self.addCleanup(self.jobs.job_path(job["id"]).unlink, missing_ok=True)
+            rows = [{"resourceId": "old", "submitId": "other", "status": "success", "type": kind},
+                    {"resourceId": "current", "submitId": job["id"], "status": "success", "type": kind}]
+            view = {"projectId": "project", "nodes": [{"node": {"projectId": "project", "nodeId": "node",
+                    "type": kind, "resources": rows}}]}
+            unconfirmed = self.dreamina.Problem("unknown", 400, "jimeng_40012")
+            endpoint = "/beeftv/v1/" + kind + "/generations"
+            with (TestClient(self.bridge.app, base_url=self.api.BASE) as client,
+                  patch.object(self.api.session, "submit", return_value=job) as submit,
+                  patch.object(self.jobs, "call", side_effect=[unconfirmed, view]) as cli):
+                client.headers["Authorization"] = "Bearer " + self.api.API_KEY
+                reply = client.post(endpoint, json={"model": job["model"], "prompt": "蓝天"}).json()
+                self.assertEqual((reply["status"], reply["id"]), ("pending", job["id"]))
+                for attempt in range(2):
+                    result = client.get(endpoint + "/" + job["id"]).json()
+                    self.assertEqual(result["status"], "succeeded")
+                    self.assertIn("/assets/" + job["id"], result["data"][0]["url"])
+                self.assertEqual(self.jobs.read_job(job["id"])["resources"], ["current"])
+                self.assertEqual([c.args[:2] for c in cli.call_args_list], [("operation", "status"), ("node", "show")])
+                submit.assert_called_once()
 
     def test_decline_stops_before_credit_confirmation(self):
         session = self.jobs.Session()

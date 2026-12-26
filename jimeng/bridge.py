@@ -16,11 +16,13 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import FileResponse
 
 import api
+import member
 from api import BASE, PORT, app, file_lock, session
-from dreamina import DATA, Problem, digest, personal_space
+from dreamina import DATA, Problem, binding, digest, personal_space, project_file
 from jobs import load
 
 TICKET = DATA / "open-panel"
+accounts = member.install(app, session)
 server = uvicorn.Server(uvicorn.Config(
     app, host="127.0.0.1", port=PORT, proxy_headers=False, access_log=False,
     log_config=None, server_header=False, timeout_graceful_shutdown=125,
@@ -75,9 +77,10 @@ def account():
 
 @panel.get("/status")
 def current():
-    project = DATA / "canvas.json"
+    owner = binding().get("owner")
+    project = project_file(owner) if owner else DATA / "canvas.json"
     return {"limit": session.limit, "reserved": session.reserved, "last": session.last,
-            "askEach": session.ask_each,
+            "askEach": session.ask_each, "desktopSeen": accounts.desktop_seen, "lastSync": accounts.last_sync,
             "canvas": load(project).get("url") if project.exists() else None}
 
 

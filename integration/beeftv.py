@@ -15,6 +15,7 @@ import psutil
 
 JIMENG_URL = "http://127.0.0.1:17891/beeftv/v1"
 VIDEO = "custom-jimeng-member-video"
+IMAGE = "custom-jimeng-member-image"
 PACKAGE = "beeftv-plugin-canvas-costs"
 
 
@@ -57,10 +58,10 @@ async def workspace(cli, credentials):
                 try:
                     await client.initialize()
 
-                    async def call(name, **args):
-                        reply = await asyncio.wait_for(client.call_tool(name, arguments=args), timeout=180)
+                    async def call(operation, **args):
+                        reply = await asyncio.wait_for(client.call_tool(operation, arguments=args), timeout=180)
                         if reply.isError or not reply.content:
-                            raise SetupError("BeefTV 未完成 " + name + "。请检查桌面连接的读写权限和版本。")
+                            raise SetupError("BeefTV 未完成 " + operation + "。请检查桌面连接的读写权限和版本。")
                         data = json.loads(reply.content[0].text)
                         return data.get("result", data)
 
@@ -79,18 +80,67 @@ async def video_manifest(call):
                              if p["id"] == "video-generations-json"))
     provider.update(id=VIDEO, label="即梦会员 · 视频", baseUrl=JIMENG_URL,
                     scopes=["user.custom-channel", "canvas", "creation", "agent"],
-                    mediaTransport={"image": "inline"})
+                    mediaTransport={"image": "inline", "video": "inline", "audio": "inline"})
     if not any(p["name"] == "operation" for p in provider["parameters"]):
         provider["parameters"].append({"name": "operation", "type": "string", "mapping": "operation"})
     provider["create"]["path"] = "/video/generations"
     provider["poll"]["path"] = "/video/generations/{{taskId}}"
     body = provider["create"]["body"]
     body["operation"] = {"$omitEmpty": {"$ref": "request.operation"}}
-    body["images"]["$omitEmpty"]["$map"]["in"]["role"] = {"$omitEmpty": {"$ref": "media.role"}}
-    return dict(apiVersion="beeftv.plugin/v3", id=VIDEO, name="即梦会员 · 视频参数", version="1.0.0",
-                description="保留首帧、尾帧、全能参考的模式及顺序。",
+    for field in ("images", "videos", "audios"):
+        body[field]["$omitEmpty"]["$map"]["in"] = {
+            "url": {"$ref": "media.value"},
+            "role": {"$omitEmpty": {"$ref": "media.role"}},
+            "order": {"$ref": "media.order"},
+            "durationMs": {"$omitEmpty": {"$ref": "media.metadata.durationMs"}},
+        }
+    # The standard image provider always declares success on POST. Track each
+    # generation by its local task ID so pending jobs and failures stay visible.
+    image = {
+        "id": IMAGE, "label": "即梦会员 · 图片", "capabilities": ["image"],
+        "baseUrl": JIMENG_URL, "scopes": provider["scopes"], "auth": provider["auth"],
+        "mediaTransport": {"image": "inline"},
+        "parameters": [
+            {"name": "model", "type": "string", "required": True},
+            {"name": "prompt", "type": "string", "required": True},
+            {"name": "images", "type": "media[]"},
+            {"name": "aspectRatio", "type": "string"},
+            {"name": "quality", "type": "string"},
+            {"name": "imageCount", "type": "integer"},
+        ],
+        "create": {
+            "method": "POST", "path": "/image/generations", "contentType": "application/json",
+            "body": {
+                "model": {"$ref": "request.model"}, "prompt": {"$ref": "request.prompt"},
+                "size": {"$omitEmpty": {"$ref": "request.aspectRatio"}},
+                "quality": {"$omitEmpty": {"$ref": "request.quality"}},
+                "n": {"$if": {"condition": {"$gt": [{"$ref": "request.imageCount"}, 0]},
+                              "then": {"$ref": "request.imageCount"}, "else": 1}},
+                "background": {"$omitEmpty": {"$if": {
+                    "condition": {"$eq": [{"$ref": "request.extra.transparentBackground"}, "true"]},
+                    "then": "transparent", "else": None,
+                }}},
+                "images": {"$omitEmpty": {"$map": {
+                    "from": {"$sortByOrder": {"$ref": "request.images"}},
+                    "as": "media", "in": {"$ref": "media.value"},
+                }}},
+            },
+        },
+        "poll": {"method": "GET", "path": "/image/generations/{{taskId}}"},
+        "response": {
+            "status": {"$ref": "response.status"},
+            "taskId": {"$coalesce": [{"$ref": "response.id"}, {"$ref": "taskId"}]},
+            "errorPaths": ["error.code"], "messagePaths": ["error.message", "message"],
+            "message": {"$coalesce": [{"$ref": "response.error.message"}, {"$ref": "response.message"}]},
+            "resultEphemeral": True,
+            "images": {"$map": {"from": {"$ref": "response.data"}, "as": "item",
+                                 "in": {"url": {"$ref": "item.url"}}}},
+        },
+    }
+    return dict(apiVersion="beeftv.plugin/v3", id=VIDEO, name="即梦会员 · 图片与视频", version="1.2.0",
+                description="通过任务号查询图片和视频结果，保留首尾帧和全能参考模式。",
                 permissions=["generation.run"], configuration=template["configuration"],
-                contributes={"providers": [provider]})
+                contributes={"providers": [provider, image]})
 
 
 def jimeng_channel(profiles):

@@ -24,8 +24,12 @@ CLI = (os.environ.get("DREAMINA_CLI") or shutil.which("dreamina-canvas.exe")
        or str(Path(os.environ.get("ProgramData") or "C:/ProgramData")
               / "dreamina-canvas" / "bin" / "dreamina-canvas.exe"))
 DEFAULTS = {"image": "seedream_5.5", "video": "seedance_2.5"}
-MAX_REFERENCES = 30
+MAX_REFERENCES = 70
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_VIDEO_BYTES = 64 * 1024 * 1024
+MAX_AUDIO_BYTES = 32 * 1024 * 1024
+MEDIA_NAMES = {"image": "图片", "video": "视频", "audio": "音频"}
+MEDIA_LIMITS = {"image": MAX_IMAGE_BYTES, "video": MAX_VIDEO_BYTES, "audio": MAX_AUDIO_BYTES}
 
 
 class Problem(Exception):
@@ -54,10 +58,27 @@ def local_prices():
     return {key: item for key, item in saved["items"].items() if isinstance(item, dict)}
 
 
-def call(*args, timeout=55):
+def binding():
+    path = DATA / "member.json"
+    if path.exists():
+        return json.loads(path.read_text(encoding="utf-8"))
+    legacy = DATA / "canvas.json"
+    owner = json.loads(legacy.read_text(encoding="utf-8"))["owner"] if legacy.exists() else None
+    return {"profile": "default", "owner": owner}
+
+
+def project_file(owner):
+    legacy = DATA / "canvas.json"
+    if legacy.exists() and json.loads(legacy.read_text(encoding="utf-8"))["owner"] == owner:
+        return legacy
+    return DATA / ("canvas-" + owner + ".json")
+
+
+def call(*args, timeout=55, profile=None):
     if not Path(CLI).is_file():
         raise Problem("找不到即梦画布 CLI，请检查本机安装。", 503, "cli_missing")
-    command = [CLI, *map(str, args), "--non-interactive", "--format", "json"]
+    profile = profile or binding()["profile"]
+    command = [CLI, *map(str, args), "--profile", profile, "--non-interactive", "--format", "json"]
     # Windows counts UTF-16 code units including argument quoting and the terminator.
     if len(subprocess.list2cmdline(command).encode("utf-16-le")) >= 32767 * 2:
         raise Problem("本次参数超过 Windows 命令长度，请缩短提示词或减少参考图。")
@@ -98,14 +119,20 @@ def call(*args, timeout=55):
     return reply["data"]
 
 
-def personal_space():
-    data = call("space", "current")
+def personal_space(profile=None):
+    current = binding()
+    data = call("space", "current", profile=profile or current["profile"])
     if data.get("kind") != "personal" or not data.get("userId"):
         raise Problem("请先在即梦画布 CLI 中选中个人空间。", 409, "personal_space_required")
+    owner = digest(str(data["userId"]).encode())
+    if profile is None and current.get("owner") and owner != current["owner"]:
+        raise Problem("当前即梦账号与绑定账号不同，请在 BeefTV 的即梦账号页切换。", 409, "account_changed")
+    value = str((data.get("credits") or {}).get("available", "")).strip()
     return {
-        "owner": digest(str(data["userId"]).encode()),
+        "owner": owner,
+        "name": str(data.get("displayName") or "个人空间")[:100],
         "vip": bool(data.get("isVip")),
-        "credits": data.get("credits", {}).get("available"),
+        "credits": int(value) if value.isdecimal() and len(value) <= 15 else None,
     }
 
 
@@ -131,41 +158,104 @@ def supported_mode(mode, kind):
     return "min" in duration and "max" in duration and duration.get("step", 1) > 0
 
 
-def models():
+def models(refresh=False):
     global _catalog, _catalog_until
-    if time.monotonic() >= _catalog_until:
+    if refresh or time.monotonic() >= _catalog_until:
         catalog = {}
         for kind in ("image", "video"):
             for item in call("model", "ls", "--type", kind)["items"]:
                 if item.get("type") != kind or not item.get("model"):
                     continue
                 supported = [mode for mode in item.get("modes", []) if supported_mode(mode, kind)]
-                # Recreate-only models require video sources, which the bridge cannot send.
-                if any(mode["name"] in ("t2i", "t2v", "first_last_frame") for mode in supported):
+                # Recreate-only models use a separate CLI operation.
+                if any(mode["name"] in ("t2i", "t2v", "first_last_frame", "m2v") for mode in supported):
                     catalog[item["model"]] = {**item, "modes": supported}
         _catalog = catalog
         _catalog_until = time.monotonic() + 600
     return _catalog
 
 
+def media_extension(data, kind):
+    """Select a fixed local suffix from the media signature, never a user filename."""
+    if kind == "image":
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "png"
+        if data.startswith(b"\xff\xd8\xff"):
+            return "jpg"
+        if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+            return "webp"
+        raise Problem("支持 PNG、JPEG 或 WebP 参考图。")
+    if data[4:8] == b"ftyp" and len(data) >= 12:
+        brand = data[8:12]
+        if kind == "audio" and brand in (b"M4A ", b"M4B ", b"isom", b"mp42", b"mp41"):
+            return "m4a"
+        if kind == "video":
+            if brand == b"qt  ":
+                return "mov"
+            if brand.startswith((b"iso", b"mp4", b"avc", b"M4V", b"dash", b"MSNV")):
+                return "mp4"
+    if data.startswith(b"\x1aE\xdf\xa3"):
+        if b"webm" in data[:256]:
+            return "webm"
+        if kind == "video" and b"matroska" in data[:256]:
+            return "mkv"
+    if kind == "video":
+        if data.startswith(b"RIFF") and data[8:12] == b"AVI ":
+            return "avi"
+        raise Problem("请使用 MP4、MOV、WebM、MKV 或 AVI 参考视频。")
+    if data.startswith(b"RIFF") and data[8:12] == b"WAVE":
+        return "wav"
+    if data.startswith(b"fLaC"):
+        return "flac"
+    if data.startswith(b"OggS"):
+        return "ogg"
+    if data.startswith(b"ID3") or (len(data) > 3 and data[0] == 255 and data[1] & 0xE6 == 0xE2):
+        return "mp3"
+    if len(data) > 6 and data[0] == 255 and data[1] & 0xF6 == 0xF0:
+        return "aac"
+    raise Problem("请使用 WAV、MP3、AAC、M4A、FLAC、Ogg 或 WebM 参考音频。")
+
+
 @dataclass
 class Reference:
     data: bytes | str
     role: str = ""
+    kind: str = "image"
+    order: int | None = None
+    duration_ms: int | float | None = None
 
     def __post_init__(self):
-        if self.role not in ("", "first_frame", "last_frame", "reference_image"):
-            raise Problem("暂支持首帧、尾帧和图片参考。")
+        if self.kind not in MEDIA_NAMES:
+            raise Problem("参考素材类型应为图片、视频或音频。")
+        name = MEDIA_NAMES[self.kind]
+        if self.role in ("reference", self.kind + "_reference") or (self.kind == "image" and self.role == "edit_source"):
+            self.role = "reference_" + self.kind
+        if self.role not in ("", "reference_" + self.kind):
+            if self.kind != "image" or self.role not in ("first_frame", "last_frame"):
+                raise Problem(f"请核对参考{name}的角色设置。")
+        if self.order is not None and (type(self.order) is not int or self.order < 0):
+            raise Problem("素材顺序 order 应为非负整数。")
+        if self.duration_ms is not None and (type(self.duration_ms) not in (int, float)
+                                             or not 0 <= self.duration_ms < math.inf):
+            raise Problem("素材时长 durationMs 应为非负毫秒数。")
+        limit = MEDIA_LIMITS[self.kind]
+        too_large = f"单份参考{name}上限为 {limit // 1024 // 1024} MiB。"
         if isinstance(self.data, str):
-            if self.data.startswith("data:image/"):
+            if self.data.startswith("data:"):
                 head, _, payload = self.data.partition(",")
-                if not head.endswith(";base64"):
-                    raise Problem("参考图请使用 Base64 Data URL。")
+                mime = head[5:].split(";", 1)[0].lower()
+                if not head.lower().endswith(";base64") or not (
+                    mime.startswith(self.kind + "/") or mime == "application/octet-stream"
+                ):
+                    raise Problem(f"请传入参考{name}的 Base64 Data URL。")
+                if len(payload) > 4 * ((limit + 2) // 3):
+                    raise Problem(too_large, 413)
                 try:
                     self.data = base64.b64decode(payload, validate=True)
                 except (ValueError, binascii.Error):
-                    raise Problem("参考图 Base64 无效。") from None
-            else:
+                    raise Problem(f"参考{name} Base64 无效。") from None
+            elif self.kind == "image":
+                # The official CLI handles legacy image URLs remotely. Never fetch a URL here.
                 try:
                     url = urlsplit(self.data)
                 except ValueError:
@@ -174,19 +264,14 @@ class Reference:
                         or url.password or len(self.data) > 8192 or "\0" in self.data):
                     raise Problem("请传入图片文件、图片 Data URL 或即梦可访问的图片网址。")
                 return
-        if not isinstance(self.data, bytes) or len(self.data) > MAX_IMAGE_BYTES:
-            raise Problem("单张参考图最大为 20 MB。")
-        if self.data.startswith(b"\x89PNG\r\n\x1a\n"):
-            self.ext = "png"
-        elif self.data.startswith(b"\xff\xd8\xff"):
-            self.ext = "jpg"
-        elif self.data[:4] == b"RIFF" and self.data[8:12] == b"WEBP":
-            self.ext = "webp"
-        else:
-            raise Problem("支持 PNG、JPEG 或 WebP 参考图。")
+        if not isinstance(self.data, bytes):
+            raise Problem(f"参考{name}需要本机文件或内联 Base64 Data URL。")
+        if len(self.data) > limit:
+            raise Problem(too_large, 413)
+        self.ext = media_extension(self.data, self.kind)
 
     def upload(self, project, resource):
-        args = ["resource", "upload", "--project-id", project, "--type", "image",
+        args = ["resource", "upload", "--project-id", project, "--type", self.kind,
                 "--resource-id", resource]
         if isinstance(self.data, str):
             data = call(*args, "--source-url", self.data)
@@ -194,26 +279,49 @@ class Reference:
             with tempfile.TemporaryDirectory(dir=DATA) as folder:
                 path = Path(folder) / f"reference.{self.ext}"
                 path.write_bytes(self.data)
-                data = call(*args, "--file", path)
-        if (data.get("mediaType", "").lower() != "image" or
+                data = call(*args, "--file", path, timeout=180)
+        if (str(data.get("mediaType", "")).lower() != self.kind or
                 data.get("sourceProjectId", project) != project or not data.get("resourceId")):
-            raise Problem("参考图归属或类型校验失败。", 409)
+            raise Problem("参考素材归属或类型校验失败。", 409)
         return data["resourceId"]
 
 
 def choose_mode(kind, refs):
     if kind == "image":
+        if any(ref.kind != "image" for ref in refs):
+            raise Problem("生图只支持参考图片。")
         return "i2i" if refs else "t2i"
     if not refs:
         return "t2v"
     roles = [item.role for item in refs]
-    if len(refs) > 2 or "reference_image" in roles:
+    if len(refs) > 2 or "reference_image" in roles or any(ref.kind != "image" for ref in refs):
         if "first_frame" in roles or "last_frame" in roles:
-            raise Problem("首尾帧模式和多图参考模式请分开使用。")
+            raise Problem("首尾帧模式和全能参考模式请分开使用。")
         return "m2v"
     if roles[0] == "last_frame" or (len(roles) == 2 and roles[1] == "first_frame"):
         raise Problem("首尾帧应按首帧、尾帧的顺序传入。")
     return "first_last_frame"
+
+
+def validate_references(rule, refs):
+    if not rule["min"] <= len(refs) <= rule["max"]:
+        raise Problem(f"此模式需要 {rule['min']} 至 {rule['max']} 份参考素材。")
+    limits = {entry["mediaType"]: entry for entry in rule.get("types", [])}
+    supplied = {ref.kind for ref in refs}
+    for kind, name in MEDIA_NAMES.items():
+        count = sum(ref.kind == kind for ref in refs)
+        limit = limits.get(kind, {})
+        minimum, maximum = limit.get("min", 0), limit.get("max", 0)
+        if count > maximum:
+            if not maximum:
+                raise Problem(f"该模式不支持参考{name}。")
+            raise Problem(f"该模式最多接收 {maximum} 份参考{name}。")
+        if count < minimum:
+            raise Problem(f"该模式至少需要 {minimum} 份参考{name}。")
+    required = rule.get("requireAnyOfTypes")
+    if required and supplied.isdisjoint(required):
+        options = "或".join(MEDIA_NAMES.get(k, k) for k in required)
+        raise Problem(f"该模式至少需要一份{options}参考。")
 
 
 def integer(value, label):
@@ -270,7 +378,7 @@ def dimensions(kind, body, metadata, spec, flags):
 
 def prepare(kind, body, refs):
     if len(refs) > MAX_REFERENCES:
-        raise Problem(f"本机即梦渠道每次最多接收 {MAX_REFERENCES} 张参考图。")
+        raise Problem(f"本机即梦渠道每次最多接收 {MAX_REFERENCES} 份参考素材。")
     prompt = body.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip() or "\0" in prompt:
         raise Problem("请填写提示词 prompt。")
@@ -278,9 +386,9 @@ def prepare(kind, body, refs):
     if not isinstance(metadata, dict):
         raise Problem("metadata 应为 JSON 对象。")
     if any(body.get(k) or metadata.get(k) for k in (
-            "mask", "negative_prompt", "audio_url", "video_url", "videos", "audios",
+            "mask", "negative_prompt", "audio_url", "video_url", "videos", "audios", "reference_videos", "reference_audios",
             "generate_audio", "stream", "style", "edit_operation")):
-        raise Problem("此接口仅支持提示词、参考图、尺寸、张数和视频时长，请移除其他创作参数。")
+        raise Problem("此接口仅支持提示词、参考素材、尺寸、张数和视频时长，请移除其他创作参数。")
     if body.get("seed") is not None or body.get("quality") not in (None, "", "auto", "standard"):
         raise Problem("即梦所选接口不接收 seed 或自定义 quality。")
     if kind == "image" and body.get("response_format", "b64_json") not in ("url", "b64_json"):
@@ -292,16 +400,11 @@ def prepare(kind, body, refs):
     mode = choose_mode(kind, refs)
     if mode == "t2v" and not any(s["name"] == "t2v" for s in item["modes"]):
         raise Problem("这个视频模型需要首帧或参考图。")
-    if mode == "m2v" and len(refs) == 1 and not any(s["name"] == "m2v" for s in item["modes"]):
-        raise Problem("该模型只支持首帧，请将参考图连到首帧输入。")
-    spec = next((s for s in item["modes"] if s["name"] == mode
-                 and s["references"]["min"] <= len(refs) <= s["references"]["max"]), None)
-    if spec is None:
-        raise Problem("模型不支持该生成方式或参考图数量。")
-    if refs:
-        image_limit = next((r["max"] for r in spec["references"]["types"] if r["mediaType"] == "image"), 0)
-        if len(refs) > image_limit:
-            raise Problem(f"该模式最多接收 {image_limit} 张图片。")
+    variants = [s for s in item["modes"] if s["name"] == mode]
+    if not variants:
+        raise Problem("该模型不支持全能参考，请切换模型或使用首帧。" if mode == "m2v" else "模型不支持该生成方式。")
+    spec = next((s for s in variants if s["references"]["min"] <= len(refs) <= s["references"]["max"]), variants[0])
+    validate_references(spec["references"], refs)
     flags = {f["flag"]: f for f in spec["flags"]}
     prompt_limit = flags["--prompt"].get("maxLength", 10000)
     if len(prompt) > prompt_limit:

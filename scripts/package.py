@@ -9,11 +9,11 @@ FILES = (
     "README.md", "VERSION", "requirements.txt", "main.py", "start.cmd", "configure.cmd", "update.cmd",
     "scripts/bootstrap.py", "scripts/update.py", "integration/beeftv.py", "integration/local.py",
     "jimeng/api.py", "jimeng/bridge.py", "jimeng/catalog.py", "jimeng/dreamina.py", "jimeng/jobs.py",
-    "jimeng/panel.html", "apijd/apijd_config.py", "apijd/audio_providers.py", "apijd/image_wire.py",
+    "jimeng/panel.html", "jimeng/member.py", "apijd/apijd_config.py", "apijd/audio_providers.py", "apijd/image_wire.py",
     "apijd/jd_quote.py", "apijd/menu.py", "apijd/mj.py", "apijd/rates.py", "apijd/station.py",
     "apijd/supported.py", "apijd/sync.py", "apijd/video_caps.py", "apijd/video_wire.py",
     "pricing/__init__.py", "pricing/build.py", "pricing/display.js", "pricing/jimeng-rates.json",
-    "pricing/prices.js",
+    "pricing/prices.js", "pricing/account.js",
 )
 
 

@@ -38,14 +38,36 @@ function unavailable(label, detail) {
     return { label, formula:detail, pending:true };
 }
 
+function checkMixedReferences(limit, counts) {
+    const total = counts.image + counts.video + counts.audio;
+    if (total < limit.minTotal || total > limit.maxTotal) {
+        return unavailable('请核对参考素材', '全能参考合计需要 '+limit.minTotal+' 至 '+limit.maxTotal+' 份素材');
+    }
+    const names = {image:'图片', video:'视频', audio:'音频'};
+    for (const kind of Object.keys(names)) {
+        const field = kind[0].toUpperCase()+kind.slice(1)+'s';
+        const min = limit['min'+field] ?? 0;
+        const max = limit['max'+field] ?? 0;
+        if (counts[kind] < min || counts[kind] > max) {
+            const detail = max ? names[kind]+'参考需要 '+min+' 至 '+max+' 份' : '当前模型不支持参考'+names[kind];
+            return unavailable('请核对参考素材', detail);
+        }
+    }
+    const required = limit.requireAnyOfTypes || [];
+    if (required.length && !required.some(kind => counts[kind] > 0)) {
+        return unavailable('请核对参考素材', '至少添加一份'+required.map(kind => names[kind]).join('或')+'参考');
+    }
+}
+
 function jimengQuote(rule, input) {
-    const {resolution, seconds, count, images, allReferences} = input;
+    const {resolution, seconds, count, images, videos, audios, allReferences} = input;
     const video = rule.kind==='video';
+    const hasMedia = videos>0 || audios>0;
     if (!Object.keys(rule.modes).length) {
         return unavailable('待询价', '当前模型缺少模式信息，请按当前账号询价结算');
     }
-    if (input.videos || input.audios) {
-        return unavailable('请核对参考素材','本机即梦渠道的参考素材仅支持图片');
+    if (!video && hasMedia) {
+        return unavailable('请核对参考素材','生图只支持图片参考');
     }
     if (video && count > rule.maxCount) {
         return unavailable('请核对条数', '画布每次最多生成 '+rule.maxCount+' 条视频');
@@ -75,15 +97,24 @@ function jimengQuote(rule, input) {
     const size = rule.resolutions.find(value => resolutionId(value)===resolution);
     if (!size) return unavailable('待询价','该分辨率没有匹配的即梦报价');
     if (input.pixels && !video) return unavailable('自定义尺寸待询价','自定义像素的积分以即梦询价为准');
-    if (rule.referenceRequired && !images) return unavailable('待添加参考图','该模型需要图片输入');
+    if (rule.referenceRequired && !images && !hasMedia) {
+        if (rule.modes.m2v?.minImages === 0) return unavailable('待添加参考素材','请选择该模型支持的参考素材');
+        return unavailable('待添加参考图','该模型需要图片输入');
+    }
     if (video && !seconds) return unavailable('待选时长','即梦按视频时长计算积分');
     let mode = images ? 'i2i' : 't2i';
     if (video) {
-        const multi = allReferences || images > (rule.modes.first_last_frame?.maxImages ?? 0);
-        mode = !images ? 't2v' : multi ? 'm2v' : 'first_last_frame';
+        const multi = hasMedia || allReferences || images > (rule.modes.first_last_frame?.maxImages ?? 0);
+        mode = !images && !hasMedia ? 't2v' : multi ? 'm2v' : 'first_last_frame';
     }
     const limit = rule.modes[mode];
-    if (!limit || images<limit.minImages || images>limit.maxImages) return unavailable('请核对参考图','参考图数量与所选模式不符');
+    if (mode === 'm2v') {
+        if (!limit) return unavailable('请核对参考素材', '该模型不支持全能参考');
+        const issue = checkMixedReferences(limit, {image:images, video:videos, audio:audios});
+        if (issue) return issue;
+    } else if (!limit || images<limit.minImages || images>limit.maxImages) {
+        return unavailable('请核对参考图','参考图数量与所选模式不符');
+    }
     const unit = rule.units[mode+'/'+size.toLowerCase()];
     if (!Number.isFinite(unit) || unit <= 0) {
         return unavailable('待询价','该模式和分辨率缺少参考价，请按当前账号询价结算');
@@ -97,9 +128,11 @@ function jimengQuote(rule, input) {
     const modeLabel = {t2i:'文生图', i2i:'参考图', t2v:'文生视频', first_last_frame:images===1?'首帧':'首尾帧', m2v:'全能参考'}[mode];
     const note = [
         modeLabel+' · '+rule.asOf+' 历史参考价，按当前账号询价结算。',
+        hasMedia ? '参考视频和音频可能另计，实际以上传后即梦报价为准。' : '',
         images > 1 ? '多张参考图按同模式的单图价格估算。' : '',
     ];
-    return {label:'预计 '+total+' 积分', amount:total, currency:'credits', formula, note:note.filter(Boolean).join(' ')};
+    const label = (hasMedia ? '基础预计 ' : '预计 ')+total+' 积分';
+    return {label, amount:total, currency:'credits', partial:hasMedia, formula, note:note.filter(Boolean).join(' ')};
 }
 
 function stationQuote(rule, input) {
@@ -224,7 +257,8 @@ export function estimate(rule, input = {}) {
     }
     const seconds = input.automatic ? undefined : (input.seconds ?? rule.duration?.default);
     const resolution = resolutionId(input.resolution || rule.defaultResolution);
-    const selection = {images:0,videos:0,refSeconds:0,...input,count,resolution,seconds:seconds>0 ? Number(seconds) : undefined};
+    const selection = {refSeconds:0,...input,images:input.images ?? 0,videos:input.videos ?? 0,audios:input.audios ?? 0,
+                       count,resolution,seconds:seconds>0 ? Number(seconds) : undefined};
     const result = rule.supplier==='即梦' ? jimengQuote(rule,selection) : stationQuote(rule,selection);
     if (result.amount != null && (!Number.isFinite(result.amount) || result.amount <= 0)) {
         return unavailable('待询价','当前参数缺少有效报价');
@@ -234,7 +268,8 @@ export function estimate(rule, input = {}) {
         kind==='video' && seconds>0 ? seconds+'秒' : '',
         kind==='image' ? count+(rule.unit==='次' ? '次' : '张') : kind==='video' ? count+'条' : '',
         input.images ? input.images+'张参考图' : '',
-        input.videos ? input.videos+'段参考视频' : ''
+        input.videos ? input.videos+'段参考视频' : '',
+        input.audios ? input.audios+'段参考音频' : ''
     ].filter(Boolean).join(' · ');
     return {...result,context};
 }

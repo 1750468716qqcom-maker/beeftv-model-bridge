@@ -29,6 +29,24 @@ assert.equal(quote('dreamina_vidu_q4', frame).label, '待添加参考图');
 assert.equal(quote('seedream_5.5', '9:16 · 1.5K · 3 张').amount, 12);
 assert.equal(quote('jm_image_model_yc_mj82', '1:1 · 2K · 4 张').amount, 28);
 
+for (const options of [{videos:1}, {audios:1}, {images:1, audios:1}, {images:30, videos:10, audios:10}]) {
+    const result = quote('seedance_2.5', frame, options);
+    assert.equal(result.label, '基础预计 240 积分');
+    assert.equal(result.partial, true);
+    assert.match(result.note, /参考视频和音频可能另计，实际以上传后即梦报价为准/);
+    if (options.audios) assert.match(result.context, /段参考音频/);
+}
+assert.equal(quote('dreamina_vidu_q4', frame, {images:1, audios:3}).amount, 155);
+assert.equal(quote('dreamina_happywan', frame, {images:50, videos:10, audios:10}).amount, 105);
+assert.equal(quote('dreamina_happywan', frame, {videos:1}).amount, 105);
+assert.equal(quote('dreamina_unpriced', frame, {videos:1}).label, '待询价');
+const limited = structuredClone(client.selectedModel('jimeng-local::seedance_2.5', 'video'));
+limited.modes.m2v.maxTotal = 3;
+limited.modes.m2v.minVideos = 2;
+assert.equal(client.estimate(limited, {videos:2, audios:2}).pending, true);
+assert.equal(client.estimate(limited, {videos:1, audios:1}).pending, true);
+assert.equal(client.estimate(limited, {videos:2, audios:1}).amount, 100);
+
 for (const result of [
     quote('seedream_5.0_pro', '2K · 1 张'),
     quote('seedream_5.0_pro', '2K · 1 张', {images:1}),
@@ -39,8 +57,13 @@ for (const result of [
     quote('seedance_2.5', '720P · 16:9 · 31s'),
     quote('seedance_2.5', '720P · 1:3 · 5s'),
     quote('seedance_2.5', frame, {images:31, allReferences:true}),
-    quote('seedance_2.5', frame, {videos:1}),
-    quote('seedance_2.5', frame, {audios:1}),
+    quote('seedance_2.5', frame, {videos:11}),
+    quote('seedance_2.5', frame, {audios:11}),
+    quote('dreamina_vidu_q3', frame, {images:1, videos:1}),
+    quote('dreamina_vidu_q4', frame, {audios:1}),
+    quote('dreamina_vidu_q4', frame, {images:1, videos:1}),
+    quote('dreamina_happywan', frame, {audios:1}),
+    quote('seedream_5.5', '2K · 1 张', {audios:1}),
     quote('unpriced', '1:1 · 2K · 1 张'),
     quote('unspecified', '1:1 · 2K · 1 张', {}, 'station'),
 ]) {

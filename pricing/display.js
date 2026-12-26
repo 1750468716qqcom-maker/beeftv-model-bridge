@@ -77,6 +77,17 @@ const css = [
     '.bt-estimate-formula{margin-top:5px;line-height:1.45;font-size:12px;white-space:normal;font-variant-numeric:tabular-nums}',
     '.bt-estimate-foot{position:sticky;bottom:-12px;z-index:2;border-top:1px solid color-mix(in srgb,currentColor 15%,transparent);padding:10px 0 8px;margin:10px 0 -8px;font-size:12px;background:inherit;color:inherit}',
     '.bt-estimate-detail input{margin:0 4px;padding:3px 6px;width:80px;border-radius:5px;border:1px solid currentColor;color:inherit;background:transparent}',
+    '.bt-estimate .bt-balance{display:block;font-size:10px;line-height:1.2;font-weight:500;opacity:.85}',
+    '.bt-member-line{display:flex;align-items:center;justify-content:space-between;margin:8px 0 2px;gap:6px;flex-wrap:wrap;font-size:12px}',
+    '.bt-member-line button{font:inherit;cursor:pointer;background:none;color:inherit;text-decoration:underline;text-underline-offset:3px;border:none;padding:0}',
+    '.bt-duration{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;font:inherit;margin:5px 0 9px}',
+    '.bt-duration label{display:flex;gap:6px;align-items:center;color:inherit}',
+    '.bt-duration input,.bt-duration button{font:inherit;font-size:13px;color:inherit;line-height:1.3;border:1px solid color-mix(in srgb,currentColor 18%,transparent);border-radius:7px;padding:4px 8px;background:transparent}',
+    '.bt-duration input{width:65px;text-align:center;font-variant-numeric:tabular-nums}',
+    '.bt-duration input:focus{outline:2px solid #12957f;outline-offset:1px}',
+    '.bt-duration button{cursor:pointer;background:color-mix(in srgb,#14b8a6 10%,transparent)}',
+    '.bt-duration button:disabled{cursor:default;opacity:.68}',
+    '.bt-duration small{opacity:.75;font-size:12px}',
     '.canvas-model-picker-label:has(> .bt-cost-model) > .truncate{display:none}',
     '.bt-cost-model{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}',
 ].join('\n');
@@ -94,9 +105,46 @@ function panelColor(root) {
 export function activate(host) {
     const {createElement:h,Fragment,useRef,useState,useLayoutEffect,useEffect}=host.React;
     const portal=host.ReactDOM?.createPortal;
+    const member=memberEnabled ? createMemberUI(host) : null;
     const style = document.createElement('style');
     style.textContent=css;
     document.head.appendChild(style);
+
+    function Duration({popup,seconds,rule}) {
+        const [draft,setDraft]=useState(null);
+        const slider=popup.querySelector('input.video-duration-range[type=range]');
+        if (!slider || slider.disabled || !Number.isInteger(seconds)) return null;
+        const min=Number(slider.min), max=Number(slider.max), step=Number(slider.step || 1);
+        // A non-uniform list uses an index on the slider instead of seconds.
+        if (!(min>0 && max>min && step>0)) return null;
+        if (rule.duration?.min && (rule.duration.min!==min || rule.duration.max!==max)) return null;
+        const valid=n=>Number.isSafeInteger(n) && n>=min && n<=max && (n-min)%step===0;
+        function apply(n) {
+            if (!valid(n) || !slider.isConnected || slider.valueAsNumber===n) return;
+            const setValue=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;
+            setValue.call(slider,String(n));
+            slider.dispatchEvent(new Event('input',{bubbles:true}));
+        }
+        function finish() {
+            if (draft!==null) apply(Number(draft));
+            setDraft(null);
+        }
+        return h('div',{className:'bt-duration','data-canvas-no-drag':'',onPointerDown:e=>e.stopPropagation()},
+            h('label',null,'自定义时长',h('input',{
+                'aria-label':'自定义视频秒数',type:'number',inputMode:'numeric',min,max,step,value:draft ?? seconds,
+                onFocus:e=>e.currentTarget.select(),
+                onChange:e=>{const value=e.currentTarget.value;setDraft(value);apply(Number(value));},
+                onBlur:finish,
+                onKeyDown:e=>{
+                    e.stopPropagation();
+                    if(e.key==='Enter'){e.preventDefault();e.currentTarget.blur();}
+                    if(e.key==='Escape'){e.preventDefault();setDraft(null);}
+                }
+            }),'秒'),
+            h('small',null,min+'–'+max+' 秒'),
+            h('button',{type:'button',disabled:seconds===min && draft===null,
+                onClick:e=>{e.stopPropagation();setDraft(null);apply(min);}},'最短 '+min+' 秒'));
+    }
 
     function Price({quote,origin}) {
         return h(Fragment,null,
@@ -104,7 +152,24 @@ export function activate(host) {
             h('div',{className:'bt-estimate-formula'},quote.formula));
     }
 
-    function Details({anchor,quote,rule,onClose,voiceSeconds,onSeconds}) {
+    function Balance({account,quote}) {
+        if (!account) return null;
+        const amount=account.credits;
+        const canEstimate=amount!=null && Number.isFinite(quote.amount) && !quote.partial && !quote.pending;
+        const left=canEstimate ? amount-quote.amount : null;
+        const label=amount==null ? balanceLabel(account) : '可用 '+amount+' 积分';
+        return h('div',{className:'bt-member-line'},
+            h('span',null,label,canEstimate && (left<0 ? ' · 预计还差 '+(-left)+' 积分' : ' · 预计剩余 '+left)),
+            h('button',{type:'button',disabled:Boolean(account.busy),onClick:member.refresh},'刷新'),
+            h('button',{type:'button',onClick:member.open},'即梦账号'));
+    }
+
+    function balanceLabel(account) {
+        if (account.credits!=null) return '可用 '+account.credits+' 积分';
+        return ({loading:'同步中',offline:'即梦服务离线',login:'登录即梦',pending:'等待授权',mismatch:'请核对账号'})[account.state] || '余额待刷新';
+    }
+
+    function Details({anchor,quote,rule,account,onClose,voiceSeconds,onSeconds}) {
         const inside=useRef(null);
         useLayoutEffect(()=>{
             const node=inside.current;
@@ -142,6 +207,7 @@ export function activate(host) {
             style:{background:panelColor(root),color:getComputedStyle(anchor).color},'data-canvas-no-drag':'',
             onPointerDown:e=>e.stopPropagation(),onClick:e=>e.stopPropagation()},
             h(Price,{quote,origin:rule.supplier}),
+            h(Balance,{account,quote}),
             h('small',null,[rule.name,quote.context].filter(Boolean).join(' · ')),
             rule.actualOutput && h('label',{style:{display:'block',marginTop:9}},'预计成品',
                 h('input',{type:'number',min:0.1,max:86400,step:0.1,value:voiceSeconds,
@@ -157,6 +223,9 @@ export function activate(host) {
     }
 
     function SelectedCost({rule,props}) {
+        const isMember=rule.channel==='jimeng-local';
+        const snapshot=member?.useAccount(isMember);
+        const account=isMember ? snapshot : null;
         const anchor=useRef(null);
         const priceButton=useRef(null);
         const [panel,setPanel]=useState(null);
@@ -228,16 +297,19 @@ export function activate(host) {
         const explanation=[rule.supplier+' · '+rule.name,quote.context,quote.formula,quote.note].filter(Boolean).join('\n');
         const caption = [quote.context,rule.supplier].filter(Boolean).join(' · ');
         const badge=h('button',{ref:priceButton,type:'button',className:'bt-estimate','aria-live':'polite','aria-atomic':true,
-                'data-pending':quote.pending || quote.partial || quote.needsReview ? 'yes' : undefined,
-                'aria-label':quote.label+'，查看费用明细','aria-expanded':open,title:explanation,
-                onClick:e=>{e.stopPropagation();setOpen(value=>!value);}},quote.label);
+                'data-pending':quote.pending || quote.partial || quote.needsReview || (account && (account.state!=='ready' || (account.credits!=null && account.credits<quote.amount))) ? 'yes' : undefined,
+                'aria-label':quote.label+(account ? '，'+balanceLabel(account) : '')+'，查看费用明细','aria-expanded':open,title:explanation,
+                onClick:e=>{e.stopPropagation();setOpen(value=>!value);}},quote.label,
+                account && h('span',{className:'bt-balance'},balanceLabel(account)));
         return h(Fragment,null,
             h('span',{ref:anchor,hidden:true}),
             panel.submit && portal ? portal(badge,panel.submit) : badge,
-            open && portal && priceButton.current && portal(h(Details,{anchor:priceButton.current,quote,rule,
+            open && portal && priceButton.current && portal(h(Details,{anchor:priceButton.current,quote,rule,account,
                 onClose:()=>setOpen(false),voiceSeconds,onSeconds:setSeconds}),document.body),
             panel.popup && portal && portal(h('div',{className:'bt-estimate-foot','aria-live':'polite',title:explanation},
+                rule.kind==='video' && !input.automatic && h(Duration,{popup:panel.popup,seconds:input.seconds,rule}),
                 h(Price,{quote,origin:caption}),
+                h(Balance,{account,quote}),
                 quote.needsReview && h('div',{className:'bt-estimate-formula'},'站方说明与计费公式有差异，按公式估算。')),panel.popup),
             panel.label && portal && panel.menu===rule.menu && portal(
                 h('span',{className:'bt-cost-model'},rule.name),panel.label)
@@ -247,5 +319,5 @@ export function activate(host) {
     const detach=host.contribute('canvas.promptActions',{
         id:'cost-for-selection',label:'费用预估',nodeTypes:['image','video','audio'],order:-80,component:ComposerCost
     });
-    return ()=>{detach?.();style.remove();};
+    return ()=>{member?.dispose();detach?.();style.remove();};
 }

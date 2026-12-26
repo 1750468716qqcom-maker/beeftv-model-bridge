@@ -6,6 +6,7 @@ import dreamina
 
 
 VIDEO_PROTOCOL = "custom-jimeng-member-video"
+IMAGE_PROTOCOL = "custom-jimeng-member-image"
 VIDEO_OPERATIONS = {
     "t2v": "text_to_video",
     "first_last_frame": "image_to_video",
@@ -13,10 +14,19 @@ VIDEO_OPERATIONS = {
 }
 
 
-def image_limit(mode):
+def media_limit(mode, kind):
     refs = mode["references"]
-    per_type = next((t["max"] for t in refs.get("types", []) if t["mediaType"] == "image"), 0)
+    per_type = next((t["max"] for t in refs.get("types", []) if t["mediaType"] == kind), 0)
     return min(per_type, refs["max"], dreamina.MAX_REFERENCES)
+
+
+def required_images(mode):
+    refs = mode["references"]
+    image_min = next((t.get("min", 0) for t in refs.get("types", []) if t["mediaType"] == "image"), 0)
+    required = set(refs.get("requireAnyOfTypes", []))
+    if not media_limit(mode, "video") and not media_limit(mode, "audio"):
+        return max(image_min, refs["min"])
+    return max(image_min, int(required == {"image"}))
 
 
 def image_capability(spec, flags, references):
@@ -60,16 +70,30 @@ def video_capability(modes, flags, references):
         if name != "t2v":
             # The CLI lists one- and two-frame variants as separate entries.
             by_operation[operation] = {
-                "minImages": max(1, min(m["references"]["min"] for m in variants)),
-                "maxImages": max(image_limit(m) for m in variants),
-                "maxVideos": 0,
-                "maxAudios": 0,
+                "minImages": min(required_images(m) for m in variants),
+                "maxImages": max(media_limit(m, "image") for m in variants),
+                "maxVideos": max(media_limit(m, "video") for m in variants),
+                "maxAudios": max(media_limit(m, "audio") for m in variants),
             }
+    # BeefTV selects audio_to_video for a prompt with only audio attached.
+    # Only advertise it if the CLI explicitly allows audio as the sole input.
+    audio_only = [m for m in modes if m["name"] == "m2v"
+                  and "audio" in m["references"].get("requireAnyOfTypes", [])
+                  and not any(t.get("min", 0) for t in m["references"]["types"] if t["mediaType"] != "audio")]
+    if audio_only:
+        operations.append("audio_to_video")
+        by_operation["audio_to_video"] = {
+            "minImages": 0, "maxImages": 0, "maxVideos": 0,
+            "maxAudios": max(media_limit(m, "audio") for m in audio_only),
+        }
+    mixed = by_operation.get("reference_to_video", {})
     rule = flags["--duration"]
     default_seconds = 5 if 5 in range(rule["min"], rule["max"] + 1, rule.get("step", 1)) else rule["min"]
     references.update(
         minImages=0 if "text_to_video" in operations else by_operation[operations[0]]["minImages"],
-        maxVideos=0, maxAudios=0, maxVideoBytes=0, maxAudioBytes=0,
+        maxVideos=mixed.get("maxVideos", 0), maxAudios=mixed.get("maxAudios", 0),
+        maxVideoBytes=dreamina.MAX_VIDEO_BYTES if mixed.get("maxVideos") else 0,
+        maxAudioBytes=dreamina.MAX_AUDIO_BYTES if mixed.get("maxAudios") else 0,
         maxVideoDurationSeconds=0, maxAudioDurationSeconds=0,
     )
     capability = {
@@ -99,7 +123,7 @@ def profile(model, price):
     spec = next((mode for mode in modes if mode["name"] == primary), modes[0])
     flags = {f["flag"]: f for f in spec["flags"]}
     references = {
-        "maxImages": max((image_limit(m) for m in modes if m["name"] != primary), default=0),
+        "maxImages": max((media_limit(m, "image") for m in modes if m["name"] != primary), default=0),
         "maxImageBytes": dreamina.MAX_IMAGE_BYTES,
         "promptMaxChars": flags["--prompt"].get("maxLength", 10000),
     }
@@ -109,6 +133,15 @@ def profile(model, price):
         capability = video_capability(modes, flags, references)
     title = price.get("title") or model.get("displayName") or model["model"]
     hints = [price["note"]] if price.get("note") else []
+    if not image and "reference_to_video" in capability["operations"]:
+        mixed = capability["operationReferences"]["reference_to_video"]
+        limits = [("图片", mixed["maxImages"]), ("视频", mixed["maxVideos"]), ("音频", mixed["maxAudios"])]
+        total = max(m["references"]["max"] for m in modes if m["name"] == "m2v")
+        hints.append("全能参考上限为" + "、".join(f"{name} {n}" for name, n in limits if n))
+        if total < sum(n for _, n in limits):
+            hints.append(f"参考素材合计最多 {total} 份")
+        if mixed["maxAudios"] and "audio_to_video" not in capability["operations"]:
+            hints.append("音频需搭配图片或视频" if mixed["maxVideos"] else "音频需搭配图片")
     if capability.get("fixedOutputs"):
         hints.append(f"每次固定生成 {capability['fixedOutputs']} 张")
     if references.get("minImages"):
@@ -116,15 +149,16 @@ def profile(model, price):
     if model["model"].endswith("_draft"):
         hints.append("样片转正片需另行询价")
     hints.append("实际积分以即梦提交前的报价为准")
+    media = [name for name in ("image", "video", "audio") if references.get("max" + name.title() + "s")]
     return {
         "model": model["model"],
         "capability": kind,
-        "protocol": "openai-image" if image else VIDEO_PROTOCOL,
+        "protocol": IMAGE_PROTOCOL if image else VIDEO_PROTOCOL,
         "displayName": title,
         "description": "。".join(hints) + "。",
-        "inputModalities": ["text", "image"] if references["maxImages"] else ["text"],
+        "inputModalities": ["text", *media],
         "authType": "bearer",
-        "referenceMediaTransport": {"image": "inline"},
+        "referenceMediaTransport": {"image": "inline"} if image else {name: "inline" for name in media},
         "capabilityConfig": {"version": 1, kind: capability},
         "capabilitySource": "user",
     }

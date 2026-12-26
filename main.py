@@ -6,7 +6,6 @@ from getpass import getpass
 import os
 from pathlib import Path
 import secrets
-import subprocess
 import sys
 
 from integration import beeftv as bt
@@ -63,20 +62,16 @@ def choose_sources(settings, previous, change):
 def member_models():
     import dreamina
     import catalog
+    import member
     try:
-        dreamina.personal_space()
+        member.bind_current()
     except dreamina.Problem as exc:
         if exc.error.get("code") == "cli_missing":
             raise bt.SetupError("请安装官方即梦画布 CLI，或设置 DREAMINA_CLI 为可执行文件路径。") from None
-        if not exc.error.get("requires_login"):
+        if not exc.error.get("requires_login") and exc.error.get("code") not in ("account_changed", "personal_space_required"):
             raise bt.SetupError(exc.error["message"]) from None
-        print("请在即梦官方页面完成登录并选中个人空间。")
-        if subprocess.run([dreamina.CLI, "auth", "login"]).returncode:
-            raise bt.SetupError("即梦登录未完成。")
-        try:
-            dreamina.personal_space()
-        except dreamina.Problem as retry:
-            raise bt.SetupError(retry.error["message"]) from None
+        print("请在 BeefTV 左侧的「即梦账号」页登录，浏览器授权完成后会自动同步。")
+        return {}, {}
     try:
         profiles, specs = catalog.discover()
     except dreamina.Problem as exc:
@@ -126,10 +121,10 @@ async def configure(root, state, change, check_only, stack):
         if "jimeng" in sources:
             profiles, specs = member_models()
             import bridge
-            channel = bt.jimeng_channel(profiles)
             manifests.append(await bt.video_manifest(call))
-            channels.append(channel)
-            tokens[channel["id"]] = bridge.api.API_KEY
+            if profiles:
+                channels.append(bt.jimeng_channel(profiles))
+                tokens["jimeng-local"] = bridge.api.API_KEY
             running.append(stack.enter_context(serving(bridge.server, listeners["jimeng"])))
         if "apijd" in sources:
             print("正在读取 APIJD 的授权模型及公开定价…")
@@ -142,7 +137,7 @@ async def configure(root, state, change, check_only, stack):
                 tokens[channel["id"]] = account["tokens"][channel["id"].removeprefix("apijd-")]
             application = station.create_app(account, station.read_catalog())
             running.append(stack.enter_context(serving(api_server(application), listeners["apijd"])))
-        package = build(root / "pricing", profiles, specs, prices)
+        package = build(root / "pricing", profiles, specs, prices, member="jimeng" in sources)
         state["sources"] = sources
 
         def save():
@@ -152,6 +147,21 @@ async def configure(root, state, change, check_only, stack):
             protected_write(key_path, account)
         await bt.install(call, channels, tokens, manifests, package, state, save)
         save()
+        if "jimeng" in sources:
+            other = [ch for ch in channels if ch["id"] != "jimeng-local"]
+
+            async def resync(updated, definitions):
+                proposed = bt.jimeng_channel(updated)
+                all_tokens = {**tokens, "jimeng-local": bridge.api.API_KEY}
+                async with bt.workspace(cli, client) as request:
+                    snapshot = await request("workspace_channel_list")
+                    row = next((ch for ch in snapshot["channels"] if ch["id"] == "jimeng-local"), {})
+                    package = build(root / "pricing", updated, definitions, prices, member=True)
+                    await bt.install(request, [proposed, *other], all_tokens, manifests, package, state, save)
+                    save()
+                    return not bt.matches(row, proposed)
+
+            bridge.accounts.sync_models = lambda updated, definitions: asyncio.run(resync(updated, definitions))
         print("\n已同步至 BeefTV")
         for channel in channels:
             print("  " + channel["name"], len(channel["models"]), "个模型")
@@ -172,7 +182,7 @@ def launch():
         from scripts.update import notify
         notify()
         print("\n请在 BeefTV 的模型菜单选择对应渠道。生成期间请保持这个窗口打开。")
-        print("即梦会在生成前请求积分确认。APIJD 按你在中转站的账户结算。")
+        print("可在「即梦账号」页查看积分与模型。APIJD 按你在中转站的账户结算。")
         has_member = "jimeng" in state["sources"]
         options = "P 打开即梦设置，" if has_member else ""
         while all(t.is_alive() for t in threads):

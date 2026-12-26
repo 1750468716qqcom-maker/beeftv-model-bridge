@@ -12,12 +12,12 @@ ROOT = Path(__file__).resolve().parent
 PACKAGE = "beeftv-plugin-canvas-costs"
 MANIFEST = {
     "name": PACKAGE,
-    "version": "1.2.0",
-    "description": "在 BeefTV 画布上根据模型参数估算即梦积分和 APIJD 费用。",
+    "version": "1.3.2",
+    "description": "连接即梦个人空间，同步积分与模型，在画布上估算即梦和 APIJD 费用。",
     "type": "module",
     "keywords": ["beeftv-plugin"],
     "beeftv": {
-        "name": "画布费用预估",
+        "name": "即梦账号与画布费用",
         "client": "./client.js",
         "permissions": ["canvas.read", "ui.slot"],
         "surfaces": ["node"],
@@ -65,11 +65,26 @@ def _modes(specs, max_images):
         if mode not in ("i2i", "first_last_frame", "m2v"):
             continue
         refs = spec["references"]
+        if mode == "m2v":
+            types = {t["mediaType"]: t for t in refs["types"]}
+            required = refs.get("requireAnyOfTypes", [])
+            limit = {"minTotal": max(1, refs["min"]), "maxTotal": min(70, refs["max"]),
+                     "requireAnyOfTypes": [kind for kind in ("image", "video", "audio") if kind in required]}
+            for kind in ("image", "video", "audio"):
+                field = kind.capitalize() + "s"
+                bounds = types.get(kind, {})
+                limit["min" + field] = bounds.get("min", 0)
+                limit["max" + field] = min(bounds.get("max", 0), limit["maxTotal"])
+            limit["maxImages"] = min(limit["maxImages"], max_images)
+            if required == ["image"] or not (limit["maxVideos"] or limit["maxAudios"]):
+                limit["minImages"] = max(limit["minImages"], 1)
+            modes[mode] = limit
+            continue
         image = next((r for r in refs["types"] if r["mediaType"] == "image"), None)
         if not image:
             continue
         minimum = max(1, refs["min"], image.get("min", 0))
-        maximum = min(30, max_images, refs["max"], image["max"])
+        maximum = min(max_images, refs["max"], image["max"])
         if minimum > maximum:
             continue
         # The CLI publishes separate entries for first-frame and paired-frame input.
@@ -97,7 +112,7 @@ def _jimeng(model, profile, spec, prices):
     # Use only the official name. A workspace label may include a personal offer.
     name = spec.get("displayName") or model
     menu = profile.get("displayName", name)
-    if not menu.endswith(" · " + name):
+    if not (menu.startswith("≈") or menu.startswith("待询价 · ")):
         menu = name
     units = {}
     for key, value in prices["units"].get(model, {}).items():
@@ -118,7 +133,7 @@ def _jimeng(model, profile, spec, prices):
     }
 
 
-def build(target: Path, jimeng_profiles: dict, jimeng_specs: dict, apijd_rates: dict) -> Path:
+def build(target: Path, jimeng_profiles: dict, jimeng_specs: dict, apijd_rates: dict, *, member=False) -> Path:
     """Return a plugin.install package directory. Each source can be empty."""
     prices = json.loads((ROOT / "jimeng-rates.json").read_text(encoding="utf-8"))
     rates = {model: _apijd(rule) for model, rule in apijd_rates.items()}
@@ -133,7 +148,8 @@ def build(target: Path, jimeng_profiles: dict, jimeng_specs: dict, apijd_rates: 
     data = json.dumps(rates, ensure_ascii=False, allow_nan=False, sort_keys=True, indent=2)
     data = data.replace("<", "\\u003c").replace(">", "\\u003e")
     parts = [f"const rates = {data};", f'const rateDate = "{date.today().isoformat()}";']
-    parts.extend((ROOT / f).read_text(encoding="utf-8") for f in ("prices.js", "display.js"))
+    parts.append("const memberEnabled = " + json.dumps(bool(member or jimeng_profiles)) + ";")
+    parts.extend((ROOT / f).read_text(encoding="utf-8") for f in ("prices.js", "account.js", "display.js"))
     files = {
         "client.js": "\n\n".join(parts),
         "package.json": json.dumps(MANIFEST, indent=2, ensure_ascii=False) + "\n",

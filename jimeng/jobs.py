@@ -7,7 +7,7 @@ import threading
 import time
 import uuid
 
-from dreamina import DATA, Problem, call, digest, local_prices, models, personal_space, prepare, uid
+from dreamina import DATA, Problem, binding, call, digest, local_prices, models, personal_space, prepare, project_file, uid
 
 
 def save(path, value):
@@ -31,7 +31,15 @@ def read_job(job_id):
     path = job_path(job_id)
     if not path.is_file():
         raise Problem("找不到这项任务。", 404, "unknown_job")
-    return load(path)
+    job = load(path)
+    owner = binding().get("owner")
+    if owner and job.get("owner", owner) != owner:
+        raise Problem("任务属于另一即梦账号，请切换账号查看。", 403, "account_changed")
+    if owner and "owner" not in job:
+        project = project_file(owner)
+        if not project.exists() or job.get("project") != load(project)["id"]:
+            raise Problem("原画布与当前账号不匹配。", 403, "account_changed")
+    return job
 
 
 def record(job, **changes):
@@ -47,7 +55,7 @@ def check_subject(data, owner):
 
 
 def project_for(owner):
-    path = DATA / "canvas.json"
+    path = project_file(owner)
     if not path.exists():
         save(path, {"id": uid(), "owner": owner, "ready": False})
     project = load(path)
@@ -100,11 +108,13 @@ def confirmation_text(job, prompt, cost):
     output = f"{job['seconds']} 秒" if video else f"{count} 张"
     source = {"t2i": "文生图", "i2i": "图生图", "t2v": "文生视频",
               "first_last_frame": "首尾帧" if len(job["uploads"]) == 2 else "首帧生视频",
-              "m2v": "多图参考"}[job["mode"]]
+              "m2v": "全能参考"}[job["mode"]]
     unit = "秒" if video else "张"
     average = cost / (job["seconds"] if video else count)
-    count_refs = len(job["uploads"])
-    reference = f"参考图 {count_refs} 张" if count_refs else "无参考图"
+    kinds = job.get("media", ["image"] * len(job["uploads"]))
+    reference = " · ".join(f"{label} {kinds.count(kind)} {unit}" for kind, label, unit in (
+        ("image", "参考图", "张"), ("video", "参考视频", "段"), ("audio", "参考音频", "段"))
+        if kind in kinds) or "无参考图"
     ratio = job.get("ratio")
     selection = " · ".join(filter(None, [ratio, job["size"], output, reference]))
     notice = ""
@@ -112,6 +122,9 @@ def confirmation_text(job, prompt, cost):
         notice = "样片有有效期，过期后无法转正片。转正片需另行报价。\n"
     elif price.get("base") == 0 and cost > 0:
         notice = "本次报价高于菜单中的 0 积分参考价。\n"
+    balance = job.get("before")
+    if balance is not None:
+        notice += f"即梦可用 {balance} 积分，按上限扣除后预计剩余 {balance - cost} 积分。\n"
     return (f"本次最多 {cost} 积分，平均 {average:g} 积分/{unit}\n"
             f"{name}  ·  {source}\n{selection}\n"
             f"{notice}\n{prompt.strip()[:115]}\n\n"
@@ -133,6 +146,7 @@ class Session:
         self.ask_each = True
         self.owner = None
         self.last = ""
+        self.switching = False
 
     def set_limit(self, value):
         if type(value) is not int or value < 0:
@@ -170,7 +184,10 @@ class Session:
         if dry:
             return verify(job, args, mode)
         job["display_name"] = models()[model].get("displayName") or model
+        job["media"] = [ref.kind for ref in refs]
         with self.lock:
+            if self.switching:
+                raise Problem("即梦正在切换账号，请完成授权后再提交。", 409, "account_changed")
             if job_path(job_id).exists():
                 job = read_job(job_id)
                 if job["fingerprint"] != fingerprint:
@@ -185,7 +202,9 @@ class Session:
             if beef:
                 # Check the CLI's actual plan before creating drafts or uploading references.
                 verify(job, args, mode)
-            owner = personal_space()["owner"]
+            space = personal_space()
+            owner = space["owner"]
+            job.update(owner=owner, before=space.get("credits"))
             if self.owner is not None and owner != self.owner:
                 raise Problem("当前即梦账号已更换，生成已停止。", 409, "account_changed")
             self.owner = owner
@@ -201,7 +220,7 @@ class Session:
             except Problem as exc:
                 exc.error["id"] = job_id
                 if job["status"] == "preparing":
-                    record(job, status="blocked")
+                    record(job, status="blocked", blockedReason=exc.error.get("code"))
                     self.last = str(exc)
                 else:
                     self.last = f"请核对原任务 {job_id}，已保留预算。"
@@ -217,6 +236,9 @@ class Session:
         if (type(cost) is not int or cost < 0 or len(items) != 1 or items[0].get("error")
                 or items[0].get("nodeId") != job["node"] or items[0].get("maxCredits") != cost):
             raise Problem("即梦尚未给出完整报价，请核对画布草稿。", 409, "quote_unavailable")
+        job["quoted"] = cost
+        if job.get("before") is not None and cost > job["before"]:
+            raise Problem(f"即梦报价 {cost} 积分，账号可用 {job['before']} 积分，已保留草稿。", 402, "insufficient_credits")
         if confirmation_prompt is not None:
             if not confirm_one(job, confirmation_prompt, cost):
                 raise Problem("本次生成已取消，草稿保留在即梦画布。", 409, "declined")
@@ -270,6 +292,43 @@ def failure_details(data, resources):
     return result
 
 
+def from_node(job):
+    """Recover only resources belonging to this submission, even on a reused canvas."""
+    if not job.get("node"):
+        return job
+    doc = call("node", "show", "--node-id", job["node"], "--project-id", job["project"], timeout=20)
+    if doc.get("projectId") != job["project"]:
+        return job
+    for row in doc.get("nodes", []):
+        node = row.get("node") or {}
+        if (node.get("nodeId") != job["node"] or node.get("projectId") != job["project"]
+                or node.get("type") != job["kind"]):
+            continue
+        resources = [r for r in node.get("resources", []) if r.get("submitId") == job["id"]
+                     and r.get("type") == job["kind"] and r.get("sourceProjectId", job["project"]) == job["project"]]
+        if resources:
+            update_results(job, "success", resources)
+        break
+    return job
+
+
+def update_results(job, state, results):
+    success = {"success", "succeeded", "completed"}
+    failures = {"failed", "canceled", "cancelled", "rejected"}
+    states = [str(r.get("state") or r.get("status") or "").lower() for r in results]
+    if state in failures or any(value in failures for value in states):
+        normalized = [dict(r, state=s) for r, s in zip(results, states)]
+        job.update(status="failed", error=failure_details({"state": state}, normalized))
+    elif (state in success and len(results) == job["count"] and all(value in success for value in states)
+          and all(r.get("resourceId") for r in results)
+          and len({r["resourceId"] for r in results}) == job["count"]):
+        job.update(status="completed", resources=[r["resourceId"] for r in results])
+    elif state in ("pending", "running", "processing", "queued", "in_progress") or results:
+        job["status"] = "in_progress"
+    else:
+        job["status"] = "unknown"
+
+
 def poll(job, wait=False):
     if job["status"] not in ("queued", "in_progress", "unknown"):
         return job
@@ -279,19 +338,17 @@ def poll(job, wait=False):
     try:
         data = call(*task, timeout=100 if wait else 25)
     except Problem as exc:
-        if wait and exc.error["code"] == "jimeng_40012":
-            return poll(job)
+        if exc.error.get("code") in ("jimeng_40012", "cli_interrupted", "cli_invalid_response"):
+            return from_node(job)
         exc.error.update(id=job["id"], status_url="/v1/jobs/" + job["id"])
         raise
-    state = data.get("state", "").lower()
+    state = str(data.get("state") or data.get("status") or "").lower()
     results = data.get("resources") or []
-    if state == "failed" or any(r.get("state", "").lower() == "failed" for r in results):
-        job.update(status="failed", error=failure_details(data, results))
-    elif (state in ("succeeded", "completed") and len(results) == job["count"]
-          and all(r.get("state", "").lower() == "succeeded" and r.get("resourceId") for r in results)):
-        job.update(status="completed", resources=[r["resourceId"] for r in results])
-    elif state in ("pending", "running"):
-        job["status"] = "in_progress"
-    else:
-        job["status"] = "unknown"
+    if any(r.get("submitId", job["id"]) != job["id"] for r in results):
+        return from_node(job)
+    update_results(job, state, results)
+    if job["status"] == "failed" and (data.get("serviceCode") or data.get("message")) and not job["error"].get("serviceCode"):
+        job["error"] = failure_details(data, results)
+    if job["status"] == "unknown" or (state in ("success", "succeeded", "completed") and job["status"] == "in_progress"):
+        return from_node(job)
     return job

@@ -14,7 +14,8 @@ def example_models():
     profiles = {}
     specs = {}
     for name in ("seedream_5.5", "seedream_5.0_pro", "jm_image_model_yc_mj82",
-                 "seedance_2.5", "dreamina_vidu_q3", "dreamina_vidu_q4", "unpriced"):
+                 "seedance_2.5", "dreamina_vidu_q3", "dreamina_vidu_q4", "dreamina_happywan",
+                 "dreamina_unpriced", "unpriced"):
         video = name.startswith(("seedance", "dreamina"))
         kind = "video" if video else "image"
         modes = []
@@ -44,6 +45,19 @@ def example_models():
                 "min": minimum, "max": maximum,
                 "types": [{"mediaType": "image", "min": minimum, "max": maximum}],
             }})
+        if video and name != "dreamina_vidu_q3":
+            mixed = modes[-1]["references"]
+            counts = {"image": 30, "video": 10, "audio": 10}
+            if name == "dreamina_vidu_q4":
+                counts = {"image": 12, "audio": 3}
+                mixed.update(max=15, requireAnyOfTypes=["image"])
+            elif name == "dreamina_happywan":
+                cap["references"]["maxImages"] = 50
+                counts["image"] = 50
+                mixed.update(max=70, requireAnyOfTypes=["image", "video"])
+            else:
+                mixed.update(requireAnyOfTypes=["image", "video", "audio"])
+            mixed["types"] = [{"mediaType": kind, "min": 0, "max": count} for kind, count in counts.items()]
         profiles[name] = {"model": name, "capability": kind, "capabilityConfig": {kind: cap},
                           "description": "excluded-field", "displayName": "excluded-field"}
         specs[name] = {"type": kind, "modes": modes, "displayName": name}
@@ -96,6 +110,21 @@ class PricingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             build(self.target, profiles, specs, {"seedance_2.5": station_rates()["clip"]})
         self.assertEqual((pkg / "client.js").read_bytes(), previous)
+
+    def test_mixed_limits_come_from_model_and_bridge(self):
+        profiles, specs = example_models()
+        specs["dreamina_happywan"]["modes"][-1]["references"]["max"] = 90
+        specs["seedance_2.5"]["modes"][-1]["references"]["types"][1]["min"] = 2
+        package = build(self.target, profiles, specs, {})
+        source = (package / "client.js").read_text(encoding="utf8")
+        rates, _ = json.JSONDecoder().raw_decode(source.removeprefix("const rates = "))
+        mixed = rates["dreamina_happywan"]["modes"]["m2v"]
+        self.assertEqual(mixed["maxTotal"], 70)
+        self.assertEqual(mixed["maxImages"], 50)
+        self.assertEqual(mixed["minImages"], 0)
+        self.assertEqual(mixed["requireAnyOfTypes"], ["image", "video"])
+        self.assertEqual(rates["seedance_2.5"]["modes"]["m2v"]["minVideos"], 2)
+        self.assertEqual(rates["dreamina_vidu_q4"]["modes"]["m2v"]["maxVideos"], 0)
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is optional")
     def test_client(self):
