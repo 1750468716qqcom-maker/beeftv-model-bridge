@@ -1,13 +1,16 @@
 """One personal canvas, one session budget and durable submission IDs."""
 import json
-import ctypes
 import os
 import secrets
 import threading
 import time
 import uuid
 
-from dreamina import DATA, Problem, binding, call, digest, local_prices, models, personal_space, prepare, project_file, uid
+from dreamina import DATA, Problem, binding, call, digest, models, personal_space, prepare, project_file, uid
+
+
+ACTIVE = {"queued", "in_progress", "unknown"}
+record_lock = threading.RLock()
 
 
 def save(path, value):
@@ -43,8 +46,33 @@ def read_job(job_id):
 
 
 def record(job, **changes):
-    job.update(changes)
-    save(job_path(job["id"]), job)
+    with record_lock:
+        job.update(changes)
+        save(job_path(job["id"]), job)
+
+
+def recoverable(job, retry):
+    """Reconnect a lost delivery before a second paid run of the same request."""
+    for path in sorted((DATA / "tasks").glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+        previous = load(path)
+        if (previous.get("owner") != job["owner"] or previous.get("fingerprint") != job["fingerprint"]
+                or previous.get("kind") != job["kind"]):
+            continue
+        if job.get("action") and job["action"] == previous.get("action"):
+            # Additional items belonging to the same visible multi-video action.
+            continue
+        if job.get("nodeKey") and previous.get("nodeKey") and job["nodeKey"] != previous["nodeKey"]:
+            continue
+        status = previous.get("status")
+        if status in ACTIVE:
+            return read_job(previous["id"])
+        if status == "completed":
+            if retry or ("delivery" in previous and len(previous["delivery"]) < previous["count"]):
+                return read_job(previous["id"])
+            break
+        if status == "failed":
+            break
+    return None
 
 
 def check_subject(data, owner):
@@ -100,48 +128,82 @@ def verify(job, options, mode):
                 if key in plan}}
 
 
-def confirmation_text(job, prompt, cost):
-    price = local_prices().get(job["model"], {})
-    name = job.get("display_name") or job["model"]
-    count = job["count"]
-    video = job["kind"] == "video"
-    output = f"{job['seconds']} 秒" if video else f"{count} 张"
-    source = {"t2i": "文生图", "i2i": "图生图", "t2v": "文生视频",
-              "first_last_frame": "首尾帧" if len(job["uploads"]) == 2 else "首帧生视频",
-              "m2v": "全能参考"}[job["mode"]]
-    unit = "秒" if video else "张"
-    average = cost / (job["seconds"] if video else count)
-    kinds = job.get("media", ["image"] * len(job["uploads"]))
-    reference = " · ".join(f"{label} {kinds.count(kind)} {unit}" for kind, label, unit in (
-        ("image", "参考图", "张"), ("video", "参考视频", "段"), ("audio", "参考音频", "段"))
-        if kind in kinds) or "无参考图"
-    ratio = job.get("ratio")
-    selection = " · ".join(filter(None, [ratio, job["size"], output, reference]))
-    notice = ""
-    if job["model"].endswith("_draft"):
-        notice = "样片有有效期，过期后无法转正片。转正片需另行报价。\n"
-    elif price.get("base") == 0 and cost > 0:
-        notice = "本次报价高于菜单中的 0 积分参考价。\n"
-    balance = job.get("before")
-    if balance is not None:
-        notice += f"即梦可用 {balance} 积分，按上限扣除后预计剩余 {balance - cost} 积分。\n"
-    return (f"本次最多 {cost} 积分，平均 {average:g} 积分/{unit}\n"
-            f"{name}  ·  {source}\n{selection}\n"
-            f"{notice}\n{prompt.strip()[:115]}\n\n"
-            "是否仅确认这一次生成？60 秒内未确认将保留草稿。")
+def click_key(model, kind, prompt, size, ratio, seconds, images, videos, audios):
+    # The desktop may use CRLF while the protocol serializes LF.
+    text = prompt.strip().replace("\r\n", "\n")
+    return (model, kind, digest(text.encode()), size.lower(), ratio, seconds, images, videos, audios)
 
 
-def confirm_one(job, prompt, cost):
-    question = confirmation_text(job, prompt, cost)
-    # IDYES (6) is the only accepting response. No is the default.
-    result = ctypes.windll.user32.MessageBoxTimeoutW(
-        None, question, "BeefTV · 即梦积分确认", 0x00050000 | 0x124, 0, 60000)
-    return result == 6
+class CanvasLimits:
+    """Consume a displayed credit cap only for the corresponding desktop action."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.pending = {}
+        self.account = secrets.token_urlsafe(18)
+
+    def reset(self):
+        with self.lock:
+            self.account = secrets.token_urlsafe(18)
+            self.pending.clear()
+
+    def register(self, data):
+        for name in ("nodeId", "model", "kind", "prompt", "resolution"):
+            if not isinstance(data.get(name), str) or not data[name].strip():
+                raise Problem("请在画布填写完整的生成参数。")
+        kind = data["kind"]
+        seconds = data.get("seconds") if kind == "video" else None
+        ratio = data.get("ratio")
+        count, ceiling = data.get("count"), data.get("ceiling")
+        refs = [data.get(key) for key in ("images", "videos", "audios")]
+        if (kind not in ("image", "video") or type(count) is not int or not 1 <= count <= 100
+                or type(ceiling) is not int or not 0 <= ceiling <= 10**9
+                or any(type(n) is not int or not 0 <= n <= 70 for n in refs)
+                or (kind == "video" and (type(seconds) is not int or seconds < 1))
+                or (ratio is not None and not isinstance(ratio, str))):
+            raise Problem("请核对画布的数量、时长和积分上限。")
+        key = click_key(data["model"], kind, data["prompt"], data["resolution"], ratio, seconds, *refs)
+        with self.lock:
+            if data.get("accountSession") != self.account:
+                raise Problem("请先在 BeefTV 刷新即梦账号。", 403, "account_changed")
+            now = time.monotonic()
+            self.pending = {node: row for node, row in self.pending.items() if row["expires"] > now}
+            canvas = data.get("canvasId")
+            self.pending[data["nodeId"]] = dict(key=key, expires=now + 45, count=count, ceiling=ceiling,
+                                                canvas=canvas if isinstance(canvas, str) else None,
+                                                action=uid(), retry=data.get("retry") is True)
+
+    def consume(self, job, prompt):
+        refs = job["media"]
+        key = click_key(job["model"], job["kind"], prompt, job["size"], job.get("ratio"), job.get("seconds"),
+                        refs.count("image"), refs.count("video"), refs.count("audio"))
+        with self.lock:
+            for node, row in list(self.pending.items()):
+                if row["expires"] <= time.monotonic():
+                    del self.pending[node]
+                    continue
+                if row["key"] != key or job["count"] > row["count"]:
+                    continue
+                # BeefTV can split one multi-output click into individual requests.
+                # Even an interrupted submission consumes its share, never a second allowance.
+                portion = row["ceiling"] * job["count"] // row["count"]
+                row["count"] -= job["count"]
+                row["ceiling"] -= portion
+                if not row["count"]:
+                    del self.pending[node]
+                job.update(nodeKey=digest(node.encode()), action=row["action"], retry=row["retry"])
+                if row["canvas"]:
+                    job["canvasKey"] = digest(row["canvas"].encode())
+                if row["count"]:
+                    row["expires"] = time.monotonic() + 180
+                return portion
+        return 0
 
 
 class Session:
     def __init__(self):
         self.lock = threading.Lock()
+        self.canvas = CanvasLimits()
         self.limit = self.reserved = 0
         self.ask_each = True
         self.owner = None
@@ -159,11 +221,13 @@ class Session:
                 self.owner = space["owner"]
                 if value < self.reserved:
                     raise Problem(f"本次已预留 {self.reserved} 积分，可暂停生成或增大总上限。")
+            self.canvas.reset()
             self.limit = value
             self.ask_each = False
 
     def ask_for_each_task(self):
         with self.lock:
+            self.canvas.reset()
             self.limit = 0
             self.ask_each = True
 
@@ -195,8 +259,8 @@ class Session:
                 if job["status"] in ("preparing", "blocked"):
                     raise Problem("原请求停在提交前，请核对面板和原任务。", 409, job["status"], id=job_id)
                 return job
-            ask = beef and self.ask_each
-            if not ask and self.limit <= self.reserved:
+            per_click = beef and self.ask_each
+            if not per_click and self.limit <= self.reserved:
                 raise Problem("生成已暂停或预算用完，请打开即梦设置面板调整本次总上限。",
                               402, "budget_disabled")
             if beef:
@@ -208,6 +272,13 @@ class Session:
             if self.owner is not None and owner != self.owner:
                 raise Problem("当前即梦账号已更换，生成已停止。", 409, "account_changed")
             self.owner = owner
+            ceiling = self.canvas.consume(job, body["prompt"]) if per_click else None
+            if beef and not idem:
+                previous = recoverable(job, job.pop("retry", False))
+                if previous:
+                    return previous
+            if beef:
+                job["delivery"] = []
             job["project"] = project_for(self.owner)
             record(job)
             try:
@@ -216,7 +287,7 @@ class Session:
                 if (result["node"]["nodeId"] != job["node"]
                         or result["node"]["projectId"] != job["project"]):
                     raise Problem("即梦返回的节点与当前任务不匹配。", 409)
-                self.run_saved(job, body["prompt"] if ask else None)
+                self.run_saved(job, ceiling)
             except Problem as exc:
                 exc.error["id"] = job_id
                 if job["status"] == "preparing":
@@ -224,10 +295,12 @@ class Session:
                     self.last = str(exc)
                 else:
                     self.last = f"请核对原任务 {job_id}，已保留预算。"
+                    if job["status"] == "unknown" and beef:
+                        return job
                 raise
         return job
 
-    def run_saved(self, job, confirmation_prompt=None):
+    def run_saved(self, job, ceiling=None):
         target = ["--project-id", job["project"], "--node-id", job["node"]]
         quote = call("node", "quote", *target)
         check_subject(quote, self.owner)
@@ -239,24 +312,24 @@ class Session:
         job["quoted"] = cost
         if job.get("before") is not None and cost > job["before"]:
             raise Problem(f"即梦报价 {cost} 积分，账号可用 {job['before']} 积分，已保留草稿。", 402, "insufficient_credits")
-        if confirmation_prompt is not None:
-            if not confirm_one(job, confirmation_prompt, cost):
-                raise Problem("本次生成已取消，草稿保留在即梦画布。", 409, "declined")
-        elif cost > self.limit - self.reserved:
-            raise Problem(f"本次报价 {cost} 积分，剩余预算 {self.limit - self.reserved} 积分。已保留草稿。",
+        available = self.limit - self.reserved if ceiling is None else ceiling
+        if cost > available:
+            hint = ("请调整本次总预算。" if ceiling is None else "请点画布费用设置本次上限，再点生成。")
+            raise Problem(f"即梦报价 {cost} 积分，可用上限 {available} 积分。已保留草稿。{hint}",
                           402, "over_budget", quoted=cost)
         auth = call("node", "confirm", *target, "--credit-ceiling", cost)
         check_subject(auth, self.owner)
         if auth.get("creditCeiling") != cost or not auth.get("creditConfirmationToken"):
             raise Problem("即梦未确认本次积分上限。", 409, "credit_check_failed")
         # Record the attempt before crossing the billable boundary. Never replay it on timeout.
-        record(job, status="unknown", quoted=cost)
-        if confirmation_prompt is None:
+        record(job, status="unknown", quoted=cost, submittedAt=int(time.time()))
+        if ceiling is None:
             self.reserved += cost
         result = call("node", "run", *target, "--submit-id", job["id"],
                       "--credit-token", auth["creditConfirmationToken"])
-        item = result["items"][0]
-        if item.get("submitId") != job["id"] or item.get("nodeId") != job["node"]:
+        items = result.get("items") if isinstance(result, dict) else None
+        item = items[0] if isinstance(items, list) and len(items) == 1 else None
+        if not isinstance(item, dict) or item.get("submitId") != job["id"] or item.get("nodeId") != job["node"]:
             raise Problem("即梦受理结果待核对，请查询原任务。", 409, "unknown_submission")
         status = str(item.get("state")).lower()
         if status == "rejected":
@@ -264,7 +337,13 @@ class Session:
             raise Problem("即梦拒绝了此任务，请核对即梦画布。", 400, "rejected")
         if status != "accepted":
             raise Problem("受理状态待确认，请查询原任务。", 409, "unknown_submission")
-        record(job, status="queued")
+        # A slow run acknowledgement can arrive after a successful status lookup.
+        with record_lock:
+            existing = read_job(job["id"])
+            if existing["status"] == "unknown":
+                record(job, status="queued", acceptedAt=int(time.time()))
+            else:
+                job.update(existing)
         self.last = f"{job['model']} 已提交，本次预留 {cost} 积分。"
 
 
@@ -316,13 +395,16 @@ def update_results(job, state, results):
     success = {"success", "succeeded", "completed"}
     failures = {"failed", "canceled", "cancelled", "rejected"}
     states = [str(r.get("state") or r.get("status") or "").lower() for r in results]
-    if state in failures or any(value in failures for value in states):
+    successful = list(dict.fromkeys(r["resourceId"] for r, value in zip(results, states)
+                                    if value in success and r.get("resourceId")))
+    if state in failures or (any(value in failures for value in states)
+                             and len(states) == job["count"] and all(v in failures | success for v in states)):
         normalized = [dict(r, state=s) for r, s in zip(results, states)]
         job.update(status="failed", error=failure_details({"state": state}, normalized))
-    elif (state in success and len(results) == job["count"] and all(value in success for value in states)
-          and all(r.get("resourceId") for r in results)
-          and len({r["resourceId"] for r in results}) == job["count"]):
-        job.update(status="completed", resources=[r["resourceId"] for r in results])
+        if successful:
+            job["partial"] = successful
+    elif state in success and len(results) == len(successful) == job["count"]:
+        job.update(status="completed", resources=successful)
     elif state in ("pending", "running", "processing", "queued", "in_progress") or results:
         job["status"] = "in_progress"
     else:
@@ -344,7 +426,9 @@ def poll(job, wait=False):
         raise
     state = str(data.get("state") or data.get("status") or "").lower()
     results = data.get("resources") or []
-    if any(r.get("submitId", job["id"]) != job["id"] for r in results):
+    if any(r.get("submitId", job["id"]) != job["id"]
+           or r.get("sourceProjectId", job["project"]) != job["project"]
+           or r.get("type", job["kind"]) != job["kind"] for r in results):
         return from_node(job)
     update_results(job, state, results)
     if job["status"] == "failed" and (data.get("serviceCode") or data.get("message")) and not job["error"].get("serviceCode"):

@@ -1,10 +1,11 @@
-"""Account, balance and confirmation boundaries with synthetic CLI replies only."""
+"""Account, balance and per-click spending limits with synthetic CLI replies only."""
 import importlib
 import json
 import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, call, patch
 
@@ -34,7 +35,7 @@ class MemberTests(unittest.TestCase):
         self.api = importlib.import_module("api")
         self.member = importlib.import_module("member")
         self.session = self.api.session
-        self.view = self.member.install(self.api.app, self.session)
+        self.view = self.member.install(self.api.app, self.session, self.api.retrieval)
         self.view.sync_models = Mock(return_value=False)
         self.owner = self.cli.digest(b"sample-a")
         self.account = space("sample-a", 72)
@@ -52,8 +53,8 @@ class MemberTests(unittest.TestCase):
             return {"items": []}
         self.assertEqual(args, ("model", "ls", "--type", "image"))
         flags = [{"flag": "--prompt"}, {"flag": "--count", "min": 1, "max": 4},
-                 {"flag": "--ratio", "values": ["1:1"], "defaultValue": "1:1"},
-                 {"flag": "--resolution", "values": ["2K"], "defaultValue": "2K"}]
+                 {"flag": "--ratio", "values": ["1:1", "16:9"], "defaultValue": "1:1"},
+                 {"flag": "--resolution", "values": ["2K", "4K"], "defaultValue": "2K"}]
         mode = {"name": "t2i", "flags": flags, "references": {"min": 0, "max": 0, "types": []}}
         return {"items": [{"model": "sample", "type": "image", "displayName": "图片示例", "modes": [mode]}]}
 
@@ -151,30 +152,268 @@ class MemberTests(unittest.TestCase):
         with self.assertRaises(self.cli.Problem):
             self.jobs.read_job(job["id"])
 
-    def test_declined_quote_returns_403_without_accepted_job_or_credit_confirmation(self):
-        self.member.bind_current()
-        self.jobs.save(self.cli.project_file(self.owner), {"id": "project", "owner": self.owner, "ready": True})
+    def image_intent(self):
+        status = self.client.get("/member/status", headers=DESKTOP).json()
+        self.assertTrue(status["accountSession"])
+        return {"accountSession": status["accountSession"], "nodeId": "a", "model": "sample",
+                "kind": "image", "prompt": "云", "resolution": "2K", "ratio": "1:1",
+                "count": 1, "images": 0, "videos": 0, "audios": 0, "ceiling": 3}
 
-        def draft(*args):
+    def register_click(self, **changes):
+        intent = {**self.image_intent(), **changes}
+        response = self.client.post("/member/intent", headers=DESKTOP, json=intent)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["ok"])
+        return intent
+
+    def simulate_generation(self, price):
+        owner = self.member.bind_current()["owner"]
+        self.jobs.save(self.cli.project_file(owner), {"id": "project", "owner": owner, "ready": True})
+        self.enterContext(patch.object(self.jobs, "verify"))
+        actions = []
+
+        def upstream(*args):
+            self.assertEqual(args[0], "node")
+            action = args[1]
+            actions.append(action)
             node = args[args.index("--node-id") + 1]
-            if args[:3] == ("node", "create", "image"):
+            subject = {"kind": "personal", "userId": self.account["userId"]}
+            if action == "create":
                 return {"node": {"nodeId": node, "projectId": "project"}}
-            self.assertEqual(args[:2], ("node", "quote"))
-            return {"totalMaxCredits": 3, "items": [{"nodeId": node, "maxCredits": 3}],
-                    "consumptionSubject": {"kind": "personal", "userId": "sample-a"}}
+            if action == "quote":
+                return {"totalMaxCredits": price, "items": [{"nodeId": node, "maxCredits": price}],
+                        "consumptionSubject": subject}
+            if action == "confirm":
+                self.assertEqual(args[args.index("--credit-ceiling") + 1], price)
+                return {"creditCeiling": price, "creditConfirmationToken": "synthetic-approval",
+                        "consumptionSubject": subject}
+            self.assertEqual(action, "run")
+            submit_id = args[args.index("--submit-id") + 1]
+            self.assertEqual(args[args.index("--credit-token") + 1], "synthetic-approval")
+            self.assertEqual(self.jobs.read_job(submit_id)["status"], "unknown")
+            return {"items": [{"nodeId": node, "submitId": submit_id, "state": "accepted"}]}
 
-        with (patch.object(self.jobs, "verify"), patch.object(self.jobs, "call", side_effect=draft) as cli,
-              patch.object(self.jobs, "confirm_one", return_value=False) as question):
-            response = self.client.post("/beeftv/v1/images/generations", json={"model": "sample", "prompt": "云"},
-                                        headers={"Authorization": "Bearer " + self.api.API_KEY})
+        self.enterContext(patch.object(self.jobs, "call", side_effect=upstream))
+        return actions
+
+    def submit_image(self, idem=None, **changes):
+        headers = {"Authorization": "Bearer " + self.api.API_KEY}
+        if idem:
+            headers["Idempotency-Key"] = idem
+        body = {"model": "sample", "prompt": "云", "quality": "2K", "size": "1:1", "n": 1, **changes}
+        return self.client.post("/beeftv/v1/image/generations", json=body, headers=headers)
+
+    def assert_over_budget(self, response):
         self.assertEqual(response.status_code, 403)
         error = response.json()["error"]
-        self.assertEqual(error["code"], "request_cancelled")
+        self.assertEqual(error["code"], "over_budget")
         self.assertFalse({"id", "task_id", "taskId", "status_url"} & error.keys())
-        self.assertEqual([c.args[:2] for c in cli.call_args_list], [("node", "create"), ("node", "quote")])
-        question.assert_called_once()
-        text = self.jobs.confirmation_text(*question.call_args.args)
-        self.assertIn("72 积分", text)
-        self.assertIn("69 积分", text)
+
+    def test_paid_quote_without_click_stays_in_draft(self):
+        actions = self.simulate_generation(3)
+        self.assert_over_budget(self.submit_image())
+        self.assertEqual(actions, ["create", "quote"])
+        self.assertEqual(self.view.read(force=True)["recent"][0]["status"], "blocked")
+
+    def test_click_covers_one_generation_and_replay_returns_the_same_job(self):
+        actions = self.simulate_generation(2)
+        intent = self.register_click()
+        accepted = self.submit_image(idem="first")
+        self.assertEqual(accepted.status_code, 200)
+        self.assertEqual(accepted.json()["status"], "pending")
+        job_id = accepted.json()["id"]
+        saved = self.jobs.read_job(job_id)
+        self.assertEqual(saved["quoted"], 2)
+        self.assertNotIn("synthetic-approval", json.dumps(saved))
+        self.assertNotIn(intent["accountSession"], json.dumps(saved))
+        self.assertEqual(self.submit_image(idem="first").json()["id"], job_id)
+        self.assertEqual(actions, ["create", "quote", "confirm", "run"])
+        self.assert_over_budget(self.submit_image(idem="next"))
+        self.assertEqual(actions.count("run"), 1)
         self.assertEqual(self.session.reserved, 0)
-        self.assertEqual(self.view.read()["recent"][0]["status"], "blocked")
+
+    def test_price_increase_above_displayed_ceiling_never_confirms(self):
+        actions = self.simulate_generation(4)
+        self.register_click()
+        self.assert_over_budget(self.submit_image())
+        self.assertEqual(actions, ["create", "quote"])
+
+    def test_click_does_not_cover_another_prompt_or_output_configuration(self):
+        actions = self.simulate_generation(3)
+        for change in ({"prompt": "山"}, {"size": "16:9"}, {"quality": "4K"}, {"n": 2}):
+            with self.subTest(change=change):
+                self.register_click()
+                self.assert_over_budget(self.submit_image(**change))
+        self.assertNotIn("confirm", actions)
+        self.assertNotIn("run", actions)
+
+    def test_only_the_desktop_may_register_a_click(self):
+        intent = self.image_intent()
+        for headers in ({}, {**DESKTOP, "Origin": "https://example.org"}, {"Origin": DESKTOP["Origin"]}):
+            response = self.client.post("/member/intent", headers=headers, json=intent)
+            self.assertEqual(response.status_code, 403)
+        self.desktop.return_value = False
+        self.assertEqual(self.client.post("/member/intent", headers=DESKTOP, json=intent).status_code, 403)
+        actions = self.simulate_generation(3)
+        self.assert_over_budget(self.submit_image())
+        self.assertNotIn("run", actions)
+
+    def test_switching_account_invalidates_a_click_and_its_session(self):
+        old = self.register_click()
+        self.account = space("sample-b", 9)
+        self.pending_login({"status": "logged_in"})
+        self.assertNotEqual(self.image_intent()["accountSession"], old["accountSession"])
+        response = self.client.post("/member/intent", headers=DESKTOP, json=old)
+        self.assertGreaterEqual(response.status_code, 400)
+        actions = self.simulate_generation(3)
+        self.assert_over_budget(self.submit_image())
+        self.assertNotIn("run", actions)
+
+    def test_zero_price_is_capped_at_zero_even_without_a_click(self):
+        actions = self.simulate_generation(0)
+        self.assertEqual(self.submit_image().json()["status"], "pending")
+        self.assertEqual(actions, ["create", "quote", "confirm", "run"])
+        self.assertEqual(self.session.reserved, 0)
+
+    def test_session_budget_reserves_the_quote_and_blocks_overspending(self):
+        actions = self.simulate_generation(3)
+        self.session.set_limit(5)
+        first = self.submit_image().json()
+        self.assertEqual(first["status"], "pending")
+        self.assertEqual(self.submit_image().json()["id"], first["id"])
+        self.assertEqual(self.session.reserved, 3)
+        self.assert_over_budget(self.submit_image(prompt="山"))
+        self.assertEqual(self.session.reserved, 3)
+        self.assertEqual(actions.count("confirm"), 1)
+        self.assertEqual(actions.count("run"), 1)
+
+    def test_split_video_action_limits_expiry_and_mismatches(self):
+        canvas = self.session.canvas
+        click = self.image_intent()
+        click.update(kind="video", model="sample_video", resolution="480p", ratio="16:9",
+                     seconds=4, images=1, count=2, ceiling=16, canvasId="sample-canvas")
+        job = {"model":"sample_video", "kind":"video", "size":"480P", "seconds":4, "count":1,
+               "ratio":"16:9", "media":["image"]}
+        canvas.register(click)
+        for change in ({"size":"720p"}, {"seconds":5}, {"media":[]}, {"media":["audio"]}):
+            self.assertEqual(canvas.consume(dict(job, **change), "云"), 0)
+        first, second = dict(job), dict(job)
+        self.assertEqual(canvas.consume(first, "云"), 8)
+        self.assertEqual(canvas.consume(second, "云"), 8)
+        self.assertEqual(first["action"], second["action"])
+        self.assertEqual(first["canvasKey"], self.cli.digest(b"sample-canvas"))
+        self.assertEqual(canvas.consume(job, "云"), 0)
+        canvas.register(click)
+        with patch.object(self.jobs.time, "monotonic", return_value=1e15):
+            self.assertEqual(canvas.consume(job, "云"), 0)
+
+    def test_accepted_timeout_restarts_recovers_and_delivers_same_job(self):
+        import retrieval
+        from test_artifacts import PNG
+        actions = self.simulate_generation(3)
+        original = self.jobs.call.side_effect
+
+        def lost_reply(*args):
+            result = original(*args)
+            if args[:2] == ("node", "run"):
+                raise self.cli.Problem("lost reply", 502, "cli_interrupted")
+            return result
+
+        self.jobs.call.side_effect = lost_reply
+        self.register_click()
+        reply = self.submit_image().json()
+        self.assertEqual(reply["status"], "pending")
+        job_id = reply["id"]
+        self.assertEqual(self.jobs.read_job(job_id)["status"], "unknown")
+        self.register_click()
+        self.assertEqual(self.submit_image().json()["id"], job_id)
+        self.assertEqual(actions.count("run"), 1)
+        # The restarted worker has no in-memory authorization or request data.
+        restarted = retrieval.Retrieval()
+        restarted.reconnect = Mock(return_value="bound")
+        receipt = {"state":"succeeded", "resources":[{"resourceId":"image", "state":"succeeded",
+                   "submitId":job_id, "sourceProjectId":"project"}]}
+
+        def download(*args, **kwargs):
+            self.assertEqual(args[:3], ("resource", "download", "image"))
+            Path(args[args.index("--output") + 1]).write_bytes(PNG)
+            return {"sizeBytes": len(PNG)}
+
+        stop = threading.Event()
+        with (patch.object(self.jobs, "call", side_effect=[
+                  self.cli.Problem("offline", 502, "network_timeout"), receipt]) as status,
+              patch.object(retrieval.artifacts, "call", side_effect=download) as files):
+            restarted.scan(stop)
+            self.assertEqual(self.jobs.read_job(job_id)["status"], "unknown")
+            restarted.request(job_id)
+            restarted.scan(stop)
+            self.assertEqual([c.args[:3] for c in status.call_args_list], [("operation","status",job_id)]*2)
+            ready = self.jobs.read_job(job_id)
+            self.assertEqual((ready["status"],ready["saved"],ready["restored"]), ("completed",1,"bound"))
+            self.assertEqual(restarted.reconnect.call_count,1)
+            self.assertEqual(self.submit_image().json()["id"],job_id)
+            url = self.api.beef_report(ready)["data"][0]["url"]
+            self.assertEqual(self.client.get(url).content, PNG)
+            self.assertEqual(self.jobs.read_job(job_id)["delivery"], [0])
+            self.assertEqual(self.client.get(url).content, PNG)
+            self.register_click(retry=True)
+            self.assertEqual(self.submit_image().json()["id"],job_id)
+            self.assertEqual(files.call_count,1)
+            self.assertEqual(actions.count("run"),1)
+
+    def test_partial_batch_preserves_only_successful_resources(self):
+        import retrieval
+        job = {"id":self.cli.uid(), "project":"project", "kind":"image", "count":2}
+        self.jobs.update_results(job, "failed", [
+            {"state":"succeeded","resourceId":"first"}, {"state":"failed","serviceCode":"20102"}])
+        self.assertEqual(job["status"],"failed")
+        ready = retrieval.outputs(job)
+        self.assertEqual((ready["count"], ready["resources"]), (1,["first"]))
+        self.assertEqual(job["count"],2)
+
+    def test_original_video_is_cached_before_beeftv_gets_the_download_link(self):
+        import retrieval
+        from test_artifacts import VIDEO
+        from test_jimeng import mode
+        model = {"model":"sample_video", "type":"video", "modes":[mode("t2v")]}
+        self.enterContext(patch.object(self.cli, "_catalog", {"sample_video":model}))
+        self.enterContext(patch.object(self.cli, "_catalog_until", float("inf")))
+        actions = self.simulate_generation(8)
+        self.register_click(model="sample_video",kind="video",ratio="16:9",seconds=4,
+                            resolution="720P",ceiling=8)
+        headers = {"Authorization":"Bearer " + self.api.API_KEY}
+        route = "/beeftv/v1/video/generations"
+        body = {"model":"sample_video","ratio":"16:9","resolution":"720","duration":4,"prompt":"云"}
+        submitted = self.client.post(route,json=body,headers=headers).json()
+        self.assertEqual(submitted["status"],"pending")
+        task = submitted["id"]
+        receipt = {"state":"succeeded","resources":[{"resourceId":"movie","state":"succeeded","submitId":task}]}
+        worker = retrieval.Retrieval()
+        stop = threading.Event()
+
+        def download(*args, **kwargs):
+            self.assertEqual(args[:3],("resource","download","movie"))
+            Path(args[args.index("--output")+1]).write_bytes(VIDEO)
+            return {"sizeBytes":len(VIDEO)}
+
+        def status():
+            return self.client.get(route+"/"+task,headers=headers).json()
+
+        with (patch.object(self.jobs,"call",return_value=receipt) as poll,
+              patch.object(self.api.retrieval.wake,"set"),
+              patch.object(retrieval.artifacts,"call",side_effect=download) as fetch):
+            self.assertEqual(status()["status"],"running")
+            with patch.object(retrieval.artifacts,"fetch",side_effect=OSError("offline")):
+                worker.scan(stop)
+            self.assertTrue(self.jobs.read_job(task)["downloadPending"])
+            self.assertEqual(status()["data"],[])
+            worker.request(task)
+            worker.scan(stop)
+            self.assertFalse(self.jobs.read_job(task)["downloadPending"])
+            response = status()
+            self.assertEqual(response["status"],"succeeded")
+            self.assertEqual(self.client.get(response["video_url"]).content,VIDEO)
+            self.assertEqual(self.jobs.read_job(task)["delivery"],[0])
+            self.assertEqual(poll.call_count,1)
+            self.assertEqual(fetch.call_count,1)
+            self.assertEqual(actions,["create","quote","confirm","run"])

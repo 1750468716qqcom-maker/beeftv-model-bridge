@@ -22,7 +22,7 @@ from dreamina import DATA, Problem, binding, digest, personal_space, project_fil
 from jobs import load
 
 TICKET = DATA / "open-panel"
-accounts = member.install(app, session)
+accounts = member.install(app, session, api.retrieval)
 server = uvicorn.Server(uvicorn.Config(
     app, host="127.0.0.1", port=PORT, proxy_headers=False, access_log=False,
     log_config=None, server_header=False, timeout_graceful_shutdown=125,

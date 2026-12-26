@@ -31,11 +31,12 @@ function collectInputs(props, panel, saved, voiceSeconds) {
     const fields = summaryValues(panel.summary, props.nodeType);
     const own = saved.get(props.nodeId) || {};
     const current = !own.model || own.model===props.model;
-    let imageCount=0, videos=0, audios=0, refSeconds=0, unknownDuration=false, unverified=false;
+    const frameRatios=[];
+    let videos=0, audios=0, refSeconds=0, unknownDuration=false, unverified=false;
     for (const item of panel.refs) {
         const ref = saved.get(item.nodeId);
         const kind = item.kind==='unknown' ? ref?.type : item.kind;
-        if (kind==='image' || kind==='character') imageCount++;
+        if (kind==='image' || kind==='character') frameRatios.push(ref?.frameRatio);
         else if (kind==='audio') audios++;
         else if (kind==='video') {
             videos++;
@@ -43,13 +44,13 @@ function collectInputs(props, panel, saved, voiceSeconds) {
             else unknownDuration=true;
         } else if (!kind) unverified=true;
     }
-    const images = Math.max(imageCount,props.referenceImages?.length || 0);
+    const images = Math.max(frameRatios.length,props.referenceImages?.length || 0);
     if (!panel.summary && current) {
         fields.seconds = Number(own.seconds) || undefined;
         fields.resolution = resolutionId(props.nodeType==='video' ? own.vquality : own.quality);
         fields.count = Number(own.count) || undefined;
     }
-    return {...fields, images, videos, audios, refSeconds:unknownDuration ? null : round(refSeconds),
+    return {...fields, images, videos, audios, frameRatios, refSeconds:unknownDuration ? null : round(refSeconds),
             unverified: unverified && images<panel.refs.length, allReferences:panel.allReferences,
             ratio:fields.ratio || props.aspectRatio || own.size, voiceSeconds,
             characters:props.nodeType==='audio' ? Array.from((props.prompt || '').trim()).length : 0,
@@ -102,10 +103,39 @@ function panelColor(root) {
     return 'Canvas';
 }
 
+// The host applies prompt skills before its submit hook. Only attach a limit to
+// that final prompt if a real gesture came from the matching composer.
+function canvasClicks(host, registerClick) {
+    const pending = new Map();
+    function remember(selection) {
+        const entry = {...selection, expires: Date.now()+15000};
+        pending.set(selection.nodeId, entry);
+        setTimeout(() => {
+            if (pending.get(selection.nodeId) === entry) pending.delete(selection.nodeId);
+        }, 15000);
+    }
+    const off = host.contribute('generation.beforeSubmit', {
+        id:'jimeng-canvas-limit', nodeTypes:['image','video'], order:1000,
+        async transform(ctx) {
+            const entry = pending.get(ctx.nodeId);
+            if (!entry) return;
+            pending.delete(ctx.nodeId);
+            const {expires, ...selection} = entry;
+            if (expires < Date.now() || selection.kind !== ctx.nodeType) return;
+            const rule = selectedModel(ctx.model,ctx.nodeType);
+            if (!rule || rule.channel !== 'jimeng-local' || rule !== selectedModel(selection.model,selection.kind)) return;
+            await registerClick({...selection, prompt:ctx.prompt});
+        }
+    });
+    return {remember, dispose() {pending.clear(); off?.();}};
+}
+
 export function activate(host) {
     const {createElement:h,Fragment,useRef,useState,useLayoutEffect,useEffect}=host.React;
     const portal=host.ReactDOM?.createPortal;
     const member=memberEnabled ? createMemberUI(host) : null;
+    const clicks=member && canvasClicks(host, member.registerClick);
+    const stopRetryWatch=member && watchJimengRetries(host, member.registerClick);
     const style = document.createElement('style');
     style.textContent=css;
     document.head.appendChild(style);
@@ -169,7 +199,7 @@ export function activate(host) {
         return ({loading:'同步中',offline:'即梦服务离线',login:'登录即梦',pending:'等待授权',mismatch:'请核对账号'})[account.state] || '余额待刷新';
     }
 
-    function Details({anchor,quote,rule,account,onClose,voiceSeconds,onSeconds}) {
+    function Details({anchor,quote,rule,account,onClose,voiceSeconds,onSeconds,override,onLimit}) {
         const inside=useRef(null);
         useLayoutEffect(()=>{
             const node=inside.current;
@@ -208,6 +238,10 @@ export function activate(host) {
             onPointerDown:e=>e.stopPropagation(),onClick:e=>e.stopPropagation()},
             h(Price,{quote,origin:rule.supplier}),
             h(Balance,{account,quote}),
+            account?.perClick && h('label',{style:{display:'block',marginTop:9}},'本次积分上限',
+                h('input',{type:'number',min:0,step:1,max:1000000000,value:override,
+                    placeholder:String(quote.amount ?? 0),onChange:e=>onLimit(e.target.value)}),'积分',
+                h('small',null,'点击生成即按此上限提交。报价超限时只保留草稿。')),
             h('small',null,[rule.name,quote.context].filter(Boolean).join(' · ')),
             rule.actualOutput && h('label',{style:{display:'block',marginTop:9}},'预计成品',
                 h('input',{type:'number',min:0.1,max:86400,step:0.1,value:voiceSeconds,
@@ -228,6 +262,8 @@ export function activate(host) {
         const account=isMember ? snapshot : null;
         const anchor=useRef(null);
         const priceButton=useRef(null);
+        const selection=useRef(null);
+        const [override,setOverride]=useState(null);
         const [panel,setPanel]=useState(null);
         const [saved,setSaved]=useState({key:'',nodes:new Map()});
         const [open,setOpen]=useState(false);
@@ -252,7 +288,8 @@ export function activate(host) {
             return ()=>observer.disconnect();
         },[]);
 
-        const keys=Array.from(new Set((panel?.refs || []).filter(r=>r.kind==='video' || r.kind==='unknown')
+        const readFrames=isMember && rule.kind==='video' && !panel?.allReferences && rule.modes.first_last_frame;
+        const keys=Array.from(new Set((panel?.refs || []).filter(r=>r.kind==='video' || r.kind==='unknown' || (readFrames && r.kind==='image'))
                     .map(r=>r.nodeId).filter(Boolean)));
         if (panel && !panel.summary && props.nodeType!=='audio') keys.push(props.nodeId);
         const refKey=JSON.stringify([canvasId,keys,panel?.refs.map(ref=>[ref.source,ref.title])]);
@@ -267,6 +304,7 @@ export function activate(host) {
                     for (const node of data?.nodes || []) {
                         const m=node.metadata || {};
                         nodes.set(node.id,{type:node.type,durationMs:Number(m.durationMs || m.video?.durationMs),
+                            frameRatio:frameRatio(m.naturalWidth,m.naturalHeight) || frameRatio(m.width,m.height),
                             model:m.model,quality:m.quality,vquality:m.vquality,seconds:m.seconds,count:m.count,size:m.size});
                     }
                     setSaved({key:refKey,nodes});
@@ -286,7 +324,27 @@ export function activate(host) {
             });
             return ()=>{stopped=true;clearTimeout(timer);off?.();};
         },[refKey]);
+        useLayoutEffect(()=>{
+            if (!isMember || !panel?.root || !clicks) return;
+            const remember=event=>{
+                if (!event.isTrusted || !selection.current || !priceButton.current?.isConnected) return;
+                if (event.type==='click') {
+                    const button=event.target.closest?.('.canvas-node-composer-submit');
+                    if (!button || button.disabled || !panel.submit?.contains(button)) return;
+                } else if (event.key!=='Enter' || event.isComposing || event.repeat || event.shiftKey ||
+                           !event.target.closest?.('textarea,[contenteditable=true]')) return;
+                clicks.remember(selection.current);
+                setOverride(null);
+            };
+            panel.root.addEventListener('click',remember,true);
+            panel.root.addEventListener('keydown',remember,true);
+            return ()=>{
+                panel.root.removeEventListener('click',remember,true);
+                panel.root.removeEventListener('keydown',remember,true);
+            };
+        },[isMember,panel?.root,panel?.submit]);
         const knownChannel=props.model.includes('::') || panel?.menu===rule.menu;
+        selection.current=null;
         if (!panel || !knownChannel) return h('span',{ref:anchor,hidden:true});
         const input=collectInputs(props,panel,saved.key===refKey ? saved.nodes : new Map(),Number(voiceSeconds)>0 ? Number(voiceSeconds) : undefined);
         let quote=estimate(rule,input);
@@ -294,21 +352,40 @@ export function activate(host) {
         if (!panel.summary && props.nodeType!=='audio' && keys.length && saved.key!==refKey) {
             quote=unavailable('正在核价','正在读取当前节点的设置');
         }
-        const explanation=[rule.supplier+' · '+rule.name,quote.context,quote.formula,quote.note].filter(Boolean).join('\n');
+        const limitKey=JSON.stringify([panel.key,props.prompt,account?.accountSession]);
+        const custom=override?.key===limitKey ? override.value : '';
+        const amount=custom==='' ? quote.amount ?? 0 : Number(custom);
+        const ceiling=Number.isSafeInteger(amount) && amount>=0 && amount<=1000000000 ? amount : 0;
+        const perClick=account?.perClick && account.state==='ready';
+        const captionLimit=perClick ? '上限 '+ceiling+' 积分' : '';
+        let buttonLabel=quote.label;
+        if (captionLimit && (quote.amount!=null || custom!=='')) buttonLabel=captionLimit;
+        else if (captionLimit && quote.label.endsWith('待询价')) buttonLabel='待询价 · 限 0 分';
+        if (perClick && account.accountSession && !input.unverified) {
+            selection.current={
+                accountSession:account.accountSession,canvasId,nodeId:props.nodeId,model:props.model,kind:rule.kind,
+                resolution:input.pixels?.replace('×','x') || resolutionId(input.resolution || rule.defaultResolution),
+                ratio:input.pixels ? null : input.ratio, seconds:input.seconds ?? rule.duration?.default,
+                count:input.count ?? rule.groupCount ?? 1,images:input.images,videos:input.videos,audios:input.audios,ceiling
+            };
+        }
+        const explanation=[rule.supplier+' · '+rule.name,quote.context,quote.formula,captionLimit,quote.note].filter(Boolean).join('\n');
         const caption = [quote.context,rule.supplier].filter(Boolean).join(' · ');
         const badge=h('button',{ref:priceButton,type:'button',className:'bt-estimate','aria-live':'polite','aria-atomic':true,
                 'data-pending':quote.pending || quote.partial || quote.needsReview || (account && (account.state!=='ready' || (account.credits!=null && account.credits<quote.amount))) ? 'yes' : undefined,
-                'aria-label':quote.label+(account ? '，'+balanceLabel(account) : '')+'，查看费用明细','aria-expanded':open,title:explanation,
-                onClick:e=>{e.stopPropagation();setOpen(value=>!value);}},quote.label,
+                'aria-label':buttonLabel+(account ? '，'+balanceLabel(account) : '')+'，查看费用明细','aria-expanded':open,title:explanation,
+                onClick:e=>{e.stopPropagation();setOpen(value=>!value);}},buttonLabel,
                 account && h('span',{className:'bt-balance'},balanceLabel(account)));
         return h(Fragment,null,
             h('span',{ref:anchor,hidden:true}),
             panel.submit && portal ? portal(badge,panel.submit) : badge,
             open && portal && priceButton.current && portal(h(Details,{anchor:priceButton.current,quote,rule,account,
+                override:custom,onLimit:value=>setOverride({key:limitKey,value}),
                 onClose:()=>setOpen(false),voiceSeconds,onSeconds:setSeconds}),document.body),
             panel.popup && portal && portal(h('div',{className:'bt-estimate-foot','aria-live':'polite',title:explanation},
                 rule.kind==='video' && !input.automatic && h(Duration,{popup:panel.popup,seconds:input.seconds,rule}),
                 h(Price,{quote,origin:caption}),
+                quote.frameHint && h('div',{className:'bt-estimate-formula'},quote.frameHint),
                 h(Balance,{account,quote}),
                 quote.needsReview && h('div',{className:'bt-estimate-formula'},'站方说明与计费公式有差异，按公式估算。')),panel.popup),
             panel.label && portal && panel.menu===rule.menu && portal(
@@ -319,5 +396,5 @@ export function activate(host) {
     const detach=host.contribute('canvas.promptActions',{
         id:'cost-for-selection',label:'费用预估',nodeTypes:['image','video','audio'],order:-80,component:ComposerCost
     });
-    return ()=>{member?.dispose();detach?.();style.remove();};
+    return ()=>{stopRetryWatch?.();clicks?.dispose();member?.dispose();detach?.();style.remove();};
 }

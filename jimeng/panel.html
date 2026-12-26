@@ -90,8 +90,8 @@ footer button.link{color:#6b7477}
           <button type="button" id="pause" hidden>暂停</button>
         </div>
       </form>
-      <div class="row"><button class="link" id="ask">切换为 BeefTV 逐次确认</button></div>
-      <p class="notice">默认每次生成前弹窗确认。设置总上限后，预算内的任务按报价自动提交。重启服务恢复逐次确认。</p>
+      <div class="row"><button class="link" id="ask">使用画布单次上限</button></div>
+      <p class="notice">默认点击画布的生成按钮即按所示上限提交。设置总预算后，Agent 和 API 也可在预算内自动提交。重启服务恢复画布单次上限。</p>
     </section>
     <section id="models">
       <h2>模型与积分</h2>
@@ -149,10 +149,10 @@ function render(state) {
   const enabled = state.limit > state.reserved
   el("left").textContent = Math.max(0, state.limit-state.reserved).toLocaleString()
   el("spent").textContent = "已预留 " + state.reserved + (state.limit ? " / " + state.limit : "")
-  el("active").textContent = state.askEach ? "逐次确认" : enabled ? "预算内自动提交" : (state.limit ? "预算已用完" : "生成已暂停")
+  el("active").textContent = state.askEach ? "画布单次上限" : enabled ? "预算内自动提交" : (state.limit ? "预算已用完" : "生成已暂停")
   el("active").className = enabled || state.askEach ? "on" : ""
   el("ask").hidden = state.askEach
-  el("spent").textContent = state.askEach ? "BeefTV 每次生成前确认报价" : el("spent").textContent
+  el("spent").textContent = state.askEach ? "按画布显示的单次上限提交" : el("spent").textContent
   el("left").nextElementSibling.textContent = state.askEach ? "自动提交预算" : "剩余可用预算"
   el("apply").textContent = enabled ? "更新上限" : "启用生成"
   el("pause").hidden = !enabled && !state.askEach

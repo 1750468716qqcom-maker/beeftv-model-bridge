@@ -15,7 +15,7 @@ function createMemberUI(host) {
     };
     const initial = {
         state: 'loading', name: '', credits: null, vip: false, images: 0, videos: 0,
-        checkedAt: 0, models: [], recent: [], message: '', busy: '',
+        checkedAt: 0, models: [], recent: [], message: '', busy: '', accountSession: '', perClick: true,
     };
     const listeners = new Set();
     let snapshot = initial;
@@ -43,6 +43,8 @@ function createMemberUI(host) {
             ...initial, state: data.state,
             name: typeof data.name === 'string' ? data.name : '',
             credits: ready ? numberOrNull(data.credits) : null,
+            accountSession: ready && typeof data.accountSession === 'string' ? data.accountSession : '',
+            perClick: data.perClick !== false,
             vip: ready && data.vip === true,
             checkedAt: numberOrNull(data.checkedAt) || 0,
             images: ready ? numberOrNull(data.images) || 0 : 0,
@@ -57,7 +59,8 @@ function createMemberUI(host) {
         clearTimeout(timer);
         if (disposed || !listeners.size || document.hidden || request) return;
         const waiting = snapshot.state === 'pending' || snapshot.state === 'loading';
-        timer = setTimeout(() => read('status'), waiting ? 2500 : 45000);
+        const retrieving = snapshot.recent.slice(0,10).some(job => job.recoverable && !job.saved);
+        timer = setTimeout(() => read('status', retrieving), waiting ? 2500 : retrieving ? 12000 : 45000);
     }
 
     async function read(action, force = false) {
@@ -125,6 +128,36 @@ function createMemberUI(host) {
     function taskChanged() {
         clearTimeout(afterTask);
         if (listeners.size && !document.hidden) afterTask = setTimeout(refresh, 950);
+    }
+
+    async function registerClick(selection) {
+        if (disposed || !selection || !selection.prompt?.trim()) return;
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 4500);
+        const options = {
+            headers: {'X-BeefTV-Member': '1', 'Content-Type': 'application/json'},
+            credentials: 'omit', cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer',
+            signal: controller.signal,
+        };
+        try {
+            const base = 'http://127.0.0.1:17891/member/';
+            let account = snapshot;
+            if (!account.accountSession) {
+                const response = await fetch(base + 'status', options);
+                account = normalize(await response.json());
+            }
+            const accountSession = selection.accountSession || account.accountSession;
+            if (disposed || !accountSession || !account.perClick || accountSession !== account.accountSession) return;
+            const model = selection.model.split('::').at(-1);
+            const body = JSON.stringify({...selection, model, accountSession});
+            const result = await fetch(base + 'intent', {...options, method: 'POST', body});
+            if (!result.ok) void refresh();
+        } catch {
+            // An unmatched request is restricted to a zero-credit quote by the bridge.
+            if (!disposed) void refresh();
+        } finally {
+            clearTimeout(timeout);
+        }
     }
 
     const style = document.createElement('style');
@@ -197,21 +230,56 @@ function createMemberUI(host) {
     }
 
     function Recent({account}) {
+        const [limit, setLimit] = useState(10);
+        const [notice, setNotice] = useState({});
+        const restored = {bound:'已回到画布', running:'画布处理中', requested:'正在取回', saved:'已保存到本机',
+            detached:'原节点已变化，成品保存在本机', unavailable:'已保存到本机，等待连接画布', failed:'已保存到本机，画布取回待核对'};
+        async function action(job, verb) {
+            const {id} = job;
+            setNotice({id, pending:true, text:verb==='open' ? '正在打开…' : '正在核对原任务…'});
+            try {
+                const reply = await fetch('http://127.0.0.1:17891/member/'+verb, {
+                    method:'POST', headers:{'X-BeefTV-Member':'1','Content-Type':'application/json'},
+                    credentials:'omit', redirect:'error', cache:'no-store', referrerPolicy:'no-referrer',
+                    body:JSON.stringify({id,accountSession:account.accountSession})
+                });
+                const data = await reply.json();
+                if (!reply.ok || !data.ok) {
+                    setNotice({id,text:data.error?.message || '请先刷新账号。'});
+                    return;
+                }
+                setNotice({id,text:verb==='open' ? '' : '已请求取回原件。'});
+                if (verb==='recover') taskChanged();
+            } catch {
+                setNotice({id,text:'请检查本机连接后再取回。'});
+            }
+        }
         const names = new Map(account.models.map(m => [m.id, m.name]));
         const states = {completed: '已完成', failed: '生成失败', blocked: '提交前停止', preparing: '准备中',
             queued: '排队中', in_progress: '生成中', unknown: '待核实', cancelled: '已取消'};
         return h('section', {className: 'jm-recent'}, h('h2', null, '最近任务'),
             h('p', {className: 'jm-muted'}, '报价为积分上限，实际扣费和退回以即梦结算为准。'),
-            account.recent.length ? h('ul', {className: 'jm-list'}, account.recent.map((job, index) => {
+            account.recent.length ? h('ul', {className: 'jm-list'}, account.recent.slice(0,limit).map((job, index) => {
                 const amount = numberOrNull(job.quoted);
+                const elapsed = job.finishedAt > job.created ? job.finishedAt - job.created : 0;
                 const warning = ['failed', 'blocked', 'unknown'].includes(job.status);
-                return h('li', {key: index},
+                const result=job.downloadPending ? '等待取回' :
+                    job.saved ? restored[job.restored] || '已保存到本机' : '正在取回原件';
+                return h('li', {key: job.id || index},
                     h('div', {className: 'jm-row'}, h('span', {className: 'jm-name'}, names.get(job.model) || job.model),
                         h('span', {className: warning ? 'jm-warning' : ''}, states[job.status] || '待核实')),
-                    h('div', {className: 'jm-row jm-muted'}, h('span', null, clock(job.created, true)),
+                    h('div', {className: 'jm-row jm-muted'}, h('span', null, clock(job.created, true),
+                        elapsed ? ' · 本次 ' + (elapsed >= 60 ? Math.floor(elapsed / 60) + '分' : '') + elapsed % 60 + '秒' : ''),
                         h('span', null, amount == null ? '无报价记录' : '报价上限 ' + amount + ' 积分')),
-                    job.reason && h('span', {className: 'jm-reason'}, job.reason));
-            })) : h('p', {className: 'jm-muted'}, '暂无本机任务'));
+                    job.reason && h('span', {className: 'jm-reason'}, job.reason),
+                    job.recoverable && h('div', {className:'jm-actions'},
+                        (job.saved || job.status==='completed') && h('small',null,result),
+                        job.saved>0 && h('button',{type:'button',disabled:notice.pending,
+                            onClick:()=>action(job,'open')},'打开文件夹'),
+                        h('button',{type:'button',disabled:notice.pending,onClick:()=>action(job,'recover')},'取回原件')),
+                    notice.id===job.id && notice.text && h('small', {role:'status'},notice.text));
+            })) : h('p', {className: 'jm-muted'}, '暂无本机任务'),
+            account.recent.length>limit && h('button',{type:'button',onClick:()=>setLimit(limit+10)},'查看更多'));
     }
 
     function AccountView() {
@@ -238,7 +306,7 @@ function createMemberUI(host) {
                         h('button', {type: 'button', className: ready ? '' : 'jm-primary', onClick: login,
                             disabled: busy || pending || account.state === 'offline' || account.state === 'loading'}, loginLabel))),
                 message && h('p', {className: 'jm-message', role: 'status'}, message)),
-            ready && h('div', {className: 'jm-sections'}, h(Catalog, {account}), h(Recent, {account}))));
+            ready && h('div', {className: 'jm-sections'}, h(Recent, {account,key:account.accountSession}), h(Catalog, {account}))));
     }
 
     const icon = h('svg', {width: 18, height: 18, viewBox: '0 0 24 24', fill: 'none',
@@ -265,5 +333,5 @@ function createMemberUI(host) {
         document.removeEventListener('visibilitychange', focused);
         style.remove();
     }
-    return {useAccount, AccountView, dispose, refresh, sync, login, open, path};
+    return {useAccount, AccountView, dispose, refresh, sync, login, open, path, registerClick};
 }

@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parent
 PACKAGE = "beeftv-plugin-canvas-costs"
 MANIFEST = {
     "name": PACKAGE,
-    "version": "1.3.2",
+    "version": "1.4.0",
     "description": "连接即梦个人空间，同步积分与模型，在画布上估算即梦和 APIJD 费用。",
     "type": "module",
     "keywords": ["beeftv-plugin"],
@@ -149,7 +149,7 @@ def build(target: Path, jimeng_profiles: dict, jimeng_specs: dict, apijd_rates: 
     data = data.replace("<", "\\u003c").replace(">", "\\u003e")
     parts = [f"const rates = {data};", f'const rateDate = "{date.today().isoformat()}";']
     parts.append("const memberEnabled = " + json.dumps(bool(member or jimeng_profiles)) + ";")
-    parts.extend((ROOT / f).read_text(encoding="utf-8") for f in ("prices.js", "account.js", "display.js"))
+    parts.extend((ROOT / f).read_text(encoding="utf-8") for f in ("prices.js", "account.js", "retry.js", "display.js"))
     files = {
         "client.js": "\n\n".join(parts),
         "package.json": json.dumps(MANIFEST, indent=2, ensure_ascii=False) + "\n",

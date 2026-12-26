@@ -209,8 +209,6 @@ class JimengTests(unittest.TestCase):
                "size": "2K", "uploads": [], "status": "queued"}
         self.jobs.record(job)
         self.addCleanup(self.jobs.job_path(job["id"]).unlink, missing_ok=True)
-        text = self.jobs.confirmation_text(job, "白云", 1)
-        self.assertIn("16:9 · 2K · 1 张 · 无参考图", text)
         receipt = {"state": "failed", "resources": [{"state": "failed", "serviceCode": 20102,
                    "message": "private user content", "creditsAmount": 1}]}
         with patch.object(self.jobs, "call", return_value=receipt) as cli:
@@ -256,20 +254,19 @@ class JimengTests(unittest.TestCase):
                 self.assertEqual([c.args[:2] for c in cli.call_args_list], [("operation", "status"), ("node", "show")])
                 submit.assert_called_once()
 
-    def test_decline_stops_before_credit_confirmation(self):
+    def test_per_click_ceiling_stops_price_increase_before_credit_confirmation(self):
         session = self.jobs.Session()
         self.assertTrue(session.ask_each)
         session.owner = self.dreamina.digest(b"test-owner")
+        session.limit = 100
         job = {"project": "sample-project", "node": "sample-node", "kind": "image",
                "model": "sample_image", "mode": "t2i", "count": 1, "size": "2K", "uploads": []}
         quote = {"totalMaxCredits": 1, "items": [{"nodeId": job["node"], "maxCredits": 1}],
                  "consumptionSubject": {"kind": "personal", "userId": "test-owner"}}
-        with patch.object(self.jobs, "call", return_value=quote) as cli, \
-             patch.object(self.jobs, "confirm_one", return_value=False) as confirm:
+        with patch.object(self.jobs, "call", return_value=quote) as cli:
             with self.assertRaises(self.dreamina.Problem) as failure:
-                session.run_saved(job, "白云")
-            self.assertEqual(failure.exception.error["code"], "declined")
-            confirm.assert_called_once()
+                session.run_saved(job, ceiling=0)
+            self.assertEqual(failure.exception.error["code"], "over_budget")
             self.assertEqual(cli.call_count, 1)
             self.assertEqual(cli.call_args.args[:2], ("node", "quote"))
             self.assertEqual(session.reserved, 0)

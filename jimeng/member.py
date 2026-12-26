@@ -1,4 +1,5 @@
 """BeefTV's local account view. The official CLI owns login and account credentials."""
+import os
 import secrets
 import threading
 import time
@@ -9,11 +10,13 @@ from fastapi.responses import JSONResponse, Response
 
 import catalog
 import dreamina
+import artifacts
 from dreamina import DATA, Problem, binding, call, personal_space, project_file
-from jobs import failure_details, load, save
+from jobs import ACTIVE, failure_details, load, read_job, save
 
 ORIGINS = {"http://wails.localhost", "https://wails.localhost"}
-ROUTES = {"/member/status": "GET", "/member/login": "POST", "/member/sync": "POST"}
+ROUTES = {"/member/status": "GET", "/member/login": "POST", "/member/sync": "POST",
+          "/member/intent": "POST", "/member/recover": "POST", "/member/open": "POST"}
 
 
 def desktop_client(port):
@@ -65,11 +68,17 @@ def recent(owner):
             job = load(path)
             if job.get("owner") != owner and ("owner" in job or not project or job.get("project") != project):
                 continue
-            row = {k: job.get(k) for k in ("model", "created", "status", "quoted")}
+            row = {k: job.get(k) for k in ("id", "model", "created", "status", "quoted", "finishedAt",
+                                           "saved", "restored", "count", "kind", "downloadPending")}
+            row["recoverable"] = row["status"] in ACTIVE or row["status"] == "completed" or bool(job.get("partial"))
             error = job.get("error") or {}
-            if row["status"] == "blocked":
-                row["reason"] = ("积分确认取消或超时，草稿已保留。" if job.get("blockedReason") == "declined"
-                                 else "已在提交前停止，未发起生成。")
+            if job.get("downloadPending"):
+                row["reason"] = "成品下载中断，正在按原任务号重试。"
+            elif row["status"] == "blocked":
+                row["reason"] = {
+                    "declined": "积分确认取消或超时，草稿已保留。",
+                    "over_budget": "报价超过上限，草稿已保留。可在画布费用明细设置本次上限。",
+                }.get(job.get("blockedReason"), "已在提交前停止，未发起生成。")
             elif row["status"] == "failed":
                 if "owner" not in job and not error.get("serviceCode") and not _known_failures:
                     error = old_failure(job)
@@ -80,7 +89,7 @@ def recent(owner):
             elif row["status"] == "unknown":
                 row["reason"] = "提交状态待核对，请先查询原任务。"
             items.append(row)
-            if len(items) >= 10:
+            if len(items) >= 100:
                 break
         except (OSError, ValueError, TypeError, KeyError):
             continue
@@ -113,7 +122,8 @@ class Member:
         with self.lock:
             if self.session.switching:
                 return {"state": "pending"}
-            if not force and not sync and self.saved and time.monotonic() - self.checked < 18:
+            if (not force and not sync and self.saved and time.monotonic() - self.checked < 18
+                    and self.saved.get("accountSession") == self.session.canvas.account):
                 return self.saved
             try:
                 space = bind_current()
@@ -130,6 +140,7 @@ class Member:
                     self.message = "已同步账号和模型。" + ("重新打开画布可刷新模型菜单。" if changed else "")
                 rows = model_rows(profiles, specs)
                 self.saved = dict(state="ready", name=space["name"], vip=space["vip"], credits=space["credits"],
+                                  accountSession=self.session.canvas.account, perClick=self.session.ask_each,
                                   checkedAt=int(time.time()), models=rows, recent=recent(space["owner"]),
                                   images=sum(m["kind"] == "image" for m in rows),
                                   videos=sum(m["kind"] == "video" for m in rows), message=self.message)
@@ -180,6 +191,7 @@ class Member:
             with self.session.lock:
                 save(DATA / "member.json", {"profile": profile, "owner": space["owner"]})
                 self.session.owner = space["owner"]
+                self.session.canvas.reset()
                 self.session.limit = self.session.reserved = 0
                 self.session.ask_each = True
                 self.session.last = ""
@@ -197,7 +209,7 @@ class Member:
                 self.message = "已登录，请检查本机连接并点击同步模型。"
 
 
-def install(app, session):
+def install(app, session, retrieval=None):
     member = Member(session)
 
     @app.middleware("http")
@@ -211,7 +223,7 @@ def install(app, session):
             return Response(status_code=403)
         headers = {"Access-Control-Allow-Origin": origin, "Vary": "Origin", "Cache-Control": "no-store"}
         if request.method == "OPTIONS":
-            headers.update({"Access-Control-Allow-Methods": method, "Access-Control-Allow-Headers": "X-BeefTV-Member",
+            headers.update({"Access-Control-Allow-Methods": method, "Access-Control-Allow-Headers": "X-BeefTV-Member, Content-Type",
                             "Access-Control-Max-Age": "300", "Access-Control-Allow-Private-Network": "true"})
             return Response(status_code=204, headers=headers)
         if (request.method != method or request.headers.get("x-beeftv-member") != "1" or
@@ -225,6 +237,39 @@ def install(app, session):
     @app.get("/member/status")
     def status(refresh: bool = False):
         return member.read(force=refresh)
+
+    @app.post("/member/intent")
+    def intent(body: dict):
+        if session.switching or not session.ask_each:
+            raise Problem("请先刷新即梦账号和预算。", 403, "account_changed")
+        session.canvas.register(body)
+        return {"ok": True}
+
+    def original(body):
+        if session.switching or body.get("accountSession") != session.canvas.account:
+            raise Problem("请先在 BeefTV 刷新即梦账号。", 403, "account_changed")
+        try:
+            job = read_job(body["id"])
+        except (KeyError, ValueError):
+            raise Problem("请从最近任务中选择原任务。") from None
+        return job
+
+    @app.post("/member/recover")
+    def recover(body: dict):
+        job = original(body)
+        if not retrieval or (job["status"] not in ACTIVE | {"completed"} and not job.get("partial")):
+            raise Problem("此任务没有可取回的成品。")
+        retrieval.request(job["id"])
+        return {"ok": True}
+
+    @app.post("/member/open")
+    def open_result(body: dict):
+        job = original(body)
+        path = artifacts.folder(job)
+        if not job.get("saved") or not path.is_dir():
+            raise Problem("成品还未保存，请点取回原件。")
+        os.startfile(str(path))
+        return {"ok": True}
 
     @app.post("/member/login")
     def login():

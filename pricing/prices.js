@@ -59,6 +59,13 @@ function checkMixedReferences(limit, counts) {
     }
 }
 
+function frameRatio(width, height) {
+    if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width<=0 || height<=0) return '';
+    let a=width, b=height;
+    while (b) [a,b]=[b,a%b];
+    return width/a+':'+height/a;
+}
+
 function jimengQuote(rule, input) {
     const {resolution, seconds, count, images, videos, audios, allReferences} = input;
     const video = rule.kind==='video';
@@ -115,9 +122,23 @@ function jimengQuote(rule, input) {
     } else if (!limit || images<limit.minImages || images>limit.maxImages) {
         return unavailable('请核对参考图','参考图数量与所选模式不符');
     }
+    const frame = {};
+    if (mode==='first_last_frame') {
+        const [first,last] = input.frameRatios || [];
+        frame.aspect = first ? '随首帧 '+first : '随首帧';
+        if (images===2 && first && last && first!==last) {
+            return {...frame,...unavailable('首尾帧比例不同','首帧 '+first+'，尾帧 '+last+'。请选择相同比例的两张图。')};
+        }
+        if (first && parts && first!==frameRatio(Number(parts[1]),Number(parts[2]))) {
+            const multi = rule.modes.m2v;
+            const alternative = images===1 && multi && !checkMixedReferences(multi,{image:1,video:0,audio:0});
+            frame.frameHint = '要生成 '+input.ratio+'，请换用该比例的'+(images===1?'首帧':'首尾帧')+
+                (alternative?'，或切换全能参考。':'。');
+        }
+    }
     const unit = rule.units[mode+'/'+size.toLowerCase()];
     if (!Number.isFinite(unit) || unit <= 0) {
-        return unavailable('待询价','该模式和分辨率缺少参考价，请按当前账号询价结算');
+        return {...frame,...unavailable('待询价','该模式和分辨率缺少参考价，请按当前账号询价结算')};
     }
     const groups = video ? count : count/rule.groupCount;
     if (!Number.isInteger(groups)) return unavailable('请核对张数','该模型每组 '+rule.groupCount+' 张');
@@ -128,11 +149,12 @@ function jimengQuote(rule, input) {
     const modeLabel = {t2i:'文生图', i2i:'参考图', t2v:'文生视频', first_last_frame:images===1?'首帧':'首尾帧', m2v:'全能参考'}[mode];
     const note = [
         modeLabel+' · '+rule.asOf+' 历史参考价，按当前账号询价结算。',
+        frame.frameHint,
         hasMedia ? '参考视频和音频可能另计，实际以上传后即梦报价为准。' : '',
         images > 1 ? '多张参考图按同模式的单图价格估算。' : '',
     ];
     const label = (hasMedia ? '基础预计 ' : '预计 ')+total+' 积分';
-    return {label, amount:total, currency:'credits', partial:hasMedia, formula, note:note.filter(Boolean).join(' ')};
+    return {...frame, label, amount:total, currency:'credits', partial:hasMedia, formula, note:note.filter(Boolean).join(' ')};
 }
 
 function stationQuote(rule, input) {
@@ -264,7 +286,7 @@ export function estimate(rule, input = {}) {
         return unavailable('待询价','当前参数缺少有效报价');
     }
     const context = [
-        resolution.toUpperCase(), kind==='audio' ? '' : input.pixels || input.ratio,
+        resolution.toUpperCase(), kind==='audio' ? '' : result.aspect || input.pixels || input.ratio,
         kind==='video' && seconds>0 ? seconds+'秒' : '',
         kind==='image' ? count+(rule.unit==='次' ? '次' : '张') : kind==='video' ? count+'条' : '',
         input.images ? input.images+'张参考图' : '',

@@ -5,10 +5,8 @@ import json
 import math
 import re
 import secrets
-import tempfile
 import threading
 import time
-from pathlib import Path
 from uuid import UUID
 
 import win32crypt
@@ -20,16 +18,19 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+import artifacts
+from retrieval import Retrieval, delivered, observe
 from catalog import discover
-from dreamina import (DATA, DEFAULTS, MAX_REFERENCES, MEDIA_LIMITS, Problem, Reference, call,
+from dreamina import (DATA, DEFAULTS, MAX_REFERENCES, MEDIA_LIMITS, Problem, Reference,
                       choose_mode, default_resolution, models)
-from jobs import Session, poll, read_job, record
+from jobs import Session, read_job
 
 PORT = 17891
 BASE = f"http://127.0.0.1:{PORT}"
 MAX_BODY = 192 * 1024 * 1024
 session = Session()
-app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+retrieval = Retrieval()
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=retrieval.lifespan)
 app.add_middleware(CORSMiddleware, allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?",
                    allow_methods=["GET", "POST"],
                    allow_headers=["Authorization", "Content-Type", "Idempotency-Key"])
@@ -64,10 +65,8 @@ beef = APIRouter(prefix="/beeftv/v1", dependencies=[Depends(authorize)])
 
 @app.exception_handler(Problem)
 async def problem_response(request, exc):
-    if request.url.path.startswith("/beeftv/") and exc.error.get("code") == "declined":
-        return JSONResponse({"error": {"code": "request_cancelled", "reason": "declined",
-                             "message": "即梦积分确认已取消或超时，保留草稿，未启动生成。"}}, status_code=403)
-    if request.url.path.startswith("/beeftv/") and exc.error.get("code") in ("account_changed", "insufficient_credits"):
+    if request.url.path.startswith("/beeftv/") and exc.error.get("code") in (
+            "account_changed", "insufficient_credits", "over_budget", "budget_disabled"):
         return JSONResponse({"error": {"code": exc.error["code"], "message": exc.error["message"]}}, status_code=403)
     return JSONResponse({"error": exc.error}, status_code=exc.status)
 
@@ -516,15 +515,6 @@ async def videos(request: Request):
     return await submit(request, "video")
 
 
-def observe(job, wait=False):
-    result = poll(job, wait)
-    if result["status"] in ("failed", "completed"):
-        with file_lock:
-            if read_job(job["id"])["status"] not in ("failed", "completed"):
-                record(result)
-    return result
-
-
 def signature(job_id, index, expiry):
     return hmac.digest(API_KEY.encode(), f"{job_id}/{index}/{expiry}".encode(), "sha256").hex()
 
@@ -573,49 +563,22 @@ def beef_status(kind: str, job_id: UUID):
     job = read_job(job_id)
     if kind not in ("image", "video") or job["kind"] != kind:
         raise Problem("找不到此任务。", 404)
-    return beef_report(observe(job))
-
-
-def download(job, index, folder):
-    if job["status"] != "completed" or not 0 <= index < job["count"]:
-        raise Problem("产物尚未就绪。", 409, "not_ready")
-    video = job["kind"] == "video"
-    path = Path(folder) / ("result.mp4" if video else "result.png")
-    info = call("resource", "download", job["resources"][index], "--project-id", job["project"],
-                "--output", path, timeout=110)
-    content_type = info.get("contentType", "").lower().split(";")[0]
-    if not path.is_file() or not path.stat().st_size:
-        raise Problem("即梦产物下载失败，请查询原任务。", 502, "download_failed")
-    with path.open("rb") as f:
-        start = f.read(16)
-    if video:
-        if start[4:8] != b"ftyp" and content_type != "video/mp4":
-            raise Problem("即梦产物格式与视频请求不符。", 502)
-        return path, "video/mp4"
-    if start.startswith(b"\xff\xd8\xff"):
-        return path, "image/jpeg"
-    if start.startswith(b"\x89PNG\r\n\x1a\n"):
-        return path, "image/png"
-    if start[:4] == b"RIFF" and start[8:12] == b"WEBP":
-        return path, "image/webp"
-    raise Problem("即梦产物格式与图片请求不符。", 502)
+    result = observe(job)
+    if result["status"] == "completed" and "delivery" in result and not result.get("saved"):
+        # Only advertise a signed URL once the original media is safely on disk.
+        retrieval.wake.set()
+        return beef_report(dict(result, status="in_progress"))
+    return beef_report(result)
 
 
 def image_bytes(job, index):
-    with tempfile.TemporaryDirectory(dir=DATA) as folder:
-        return download(job, index, folder)[0].read_bytes()
+    return artifacts.fetch(job, index)[0].read_bytes()
 
 
 def serve_media(job, index):
-    temp = tempfile.TemporaryDirectory(dir=DATA)
-    try:
-        path, mime = download(job, index, temp.name)
-        return FileResponse(path, media_type=mime, background=BackgroundTask(temp.cleanup),
-                            headers={"Cache-Control": "private, no-store",
-                                     "X-Content-Type-Options": "nosniff"})
-    except Exception:
-        temp.cleanup()
-        raise
+    path, mime = artifacts.fetch(job, index)
+    return FileResponse(path, media_type=mime, background=BackgroundTask(delivered, job["id"], index),
+                        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
 
 @v1.get("/videos/{job_id}/content")
