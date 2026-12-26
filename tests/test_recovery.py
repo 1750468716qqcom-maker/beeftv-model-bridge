@@ -54,6 +54,41 @@ class RecoveryTests(unittest.TestCase):
     def recover(self, manual=False):
         return recovery.recover("cli", {}, self.job, [self.media], manual=manual)
 
+    def video_target(self):
+        self.task.update(status="succeeded", resultState="READY", outputs=[
+            dict(mediaType="video", targetBinding={"nodeId":"node"}, materializedAssetId="asset")])
+        self.meta.update(status="success", taskStatus="succeeded", model="jimeng-local::next", assetId="asset",
+                         vquality="720p")
+        return {"taskId":"task", "nodeId":"node", "canvasId":"canvas", "assetId":"asset"}
+
+    def test_find_video_matches_original_even_when_composer_changed_model(self):
+        target = self.video_target()
+        with patch.object(recovery, "_invoke", side_effect=self.invoke) as invoke:
+            result = recovery.find_video("cli", {}, target)
+            self.assertEqual(result, {"id":self.job["id"], "model":"sample"})
+            self.assertEqual(invoke.call_args_list[0].kwargs["params"],
+                             {"query":{"projectId":"canvas", "ids":"task"}})
+            self.assertEqual(invoke.call_count, 2)
+        self.assertFalse(self.writes)
+
+    def test_find_video_requires_exact_successful_task_and_asset(self):
+        target = self.video_target()
+        for change in ({"nodeId":"other"}, {"assetId":"other"}, {"taskId":"other"}, {"canvasId":"other"},
+                       {"taskId":"task,extra"}, {"taskId":""}):
+            self.assertIsNone(recovery.find_video("cli", {}, dict(target, **change)))
+        for change in ({"providerRequestId":"wrong"}, {"model":"other::sample"}, {"status":"failed"},
+                       {"resultState":"FAILED_RETRYABLE"}, {"type":"canvas_image"}, {"clientContext":{}}):
+            with patch.dict(self.task, change):
+                self.assertIsNone(recovery.find_video("cli", {}, target))
+        for change in ({"mediaType":"image"}, {"targetBinding":{"nodeId":"other"}}, {"materializedAssetId":"old"}):
+            with patch.dict(self.task["outputs"][0], change):
+                self.assertIsNone(recovery.find_video("cli", {}, target))
+        with patch.dict(self.meta, {"assetId":"replaced"}):
+            self.assertIsNone(recovery.find_video("cli", {}, target))
+        self.listing = [self.task, self.task]
+        self.assertIsNone(recovery.find_video("cli", {}, target))
+        self.assertFalse(self.writes)
+
     def test_already_bound_or_running_is_read_only(self):
         self.wait["bound"] = True
         self.assertEqual(self.recover(manual=True), "bound")

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 
 const source = readFileSync(process.argv[2], 'utf8');
-const code = source + '\nexport { selectedModel, summaryValues, frameRatio, collectInputs };';
+const code = source + '\nexport { selectedModel, summaryValues, frameRatio, collectInputs, video480Plan, configure480 };';
 const client = await import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'));
 
 function quote(id, summary, options = {}, channel = 'jimeng-local') {
@@ -14,6 +14,35 @@ function quote(id, summary, options = {}, channel = 'jimeng-local') {
 
 assert.equal(client.selectedModel('other::seedance_2.5', 'video'), null);
 assert.equal(client.selectedModel('jimeng-local::seedance_2.5', 'image'), null);
+{
+    const fast='jimeng-local::seedance_pro_fast';
+    const flash='jimeng-local::seedance_2.6_flash';
+    const draft={resolution:'720p',ratio:'16:9',seconds:5,images:1,frameRatios:['1:1'],count:1};
+    const plan=client.video480Plan(fast,draft);
+    assert.equal(plan.model,flash);
+    assert.equal(plan.price,'预计 8 积分');
+    assert.deepEqual(plan.patch,{model:flash,vquality:'480p',seconds:'4',count:1});
+    assert.equal(client.video480Plan(flash,{...draft,resolution:'480p',seconds:4}).active,true);
+    assert.equal(client.video480Plan('station::clip',draft),null);
+    assert.equal(client.video480Plan(flash,{...draft,unverified:true}),null);
+    assert.equal(client.video480Plan(flash,{...draft,images:88}),null);
+    const metadata={model:fast,assetId:'old',taskId:'original',videoStartFrameNodeId:'source',status:'success'};
+    const calls=[];
+    const host={context:{getCanvasId:()=> 'canvas'},ops:{async call(op,params){
+        calls.push(op);
+        if (op==='canvas.nodes.get') return {canvasId:'canvas',revision:17,nodes:[{id:'v',type:'video',metadata}]};
+        assert.equal(op,'canvas.node.configure');
+        assert.equal(params.expectedRevision,17);
+        Object.assign(metadata,params.patch);
+    }}};
+    await client.configure480(host,'canvas','v',fast,plan);
+    assert.deepEqual(calls,['canvas.nodes.get','canvas.node.configure','canvas.nodes.get']);
+    assert.equal(metadata.assetId,'old');
+    assert.equal(metadata.taskId,'original');
+    assert.equal(metadata.videoStartFrameNodeId,'source');
+    await assert.rejects(client.configure480(host,'canvas','v',fast,plan));
+    assert.equal(calls.filter(op=>op==='canvas.node.configure').length,1);
+}
 for (const [resolution, points] of [['480P',60], ['720P',100], ['1080P',240], ['4K',495]]) {
     const result = quote('seedance_2.5', resolution + ' · 16:9 · 5s');
     assert.equal(result.amount, points);
@@ -294,3 +323,89 @@ assert.deepEqual(intents[2],{...selection,method:'POST',model:'seedance_2.5',ima
     prompt:context.prompt,accountSession:'two'});
 deactivate();
 assert.equal(slots.size,0);
+
+// A completed 480P job stays 480P after editing the parameters for a future 720P run.
+{
+    let observer;
+    let headerBadge;
+    let resolveOld;
+    const requests=[];
+    const header={
+        contains:badge=>Boolean(badge && badge.isConnected && badge===headerBadge),
+        appendChild:badge=>{headerBadge=badge;},
+    };
+    const root={
+        isConnected:true, dataset:{nodeId:'video',taskId:'original',nodeStatus:'success',canvasNodeType:'video'},
+        matches:()=>root.dataset.nodeStatus==='success',querySelector:()=>header,
+    };
+    const footer={};
+    const incoming={resolution:'480p',model:'seedance_2.6_flash',name:'即梦 Seedance 2.6 Flash',
+        seconds:4,width:640,height:640,verified:true,requested:'480p'};
+    const environment={
+        ...browser,
+        document:{...document,querySelectorAll:()=>root.matches() ? [root] : []},
+        MutationObserver:class { constructor(fn) { observer=fn; } observe() {} disconnect() {} },
+        async fetch(url,options) {
+            assert.equal(url,'http://127.0.0.1:17891/member/video');
+            const data=JSON.parse(options.body);
+            requests.push(data);
+            if (data.taskId==='slow') await new Promise(done=>{resolveOld=done;});
+            const video=data.taskId==='foreign' ? null : incoming;
+            return {ok:true,json:async()=>({video})};
+        },
+    };
+    const results=runInNewContext(source.replaceAll('export function ','function ')+
+        '\n({watchJimengResults, VideoResult, describeVideoResult})',environment);
+    const viewer={
+        context:host.context,
+        React:{createElement:(type,props,...children)=>({type,props,children}),useSyncExternalStore:(_,get)=>get()},
+        ReactDOM:{createPortal:(component,target)=>({component,target})},
+        ops:{async call(op,args) {
+            assert.equal(op,'canvas.nodes.get');
+            assert.equal(args.canvasId,'fixture');
+            assert.equal(args.nodeIds.join(','),'video');
+            return {nodes:[{id:'video',type:'video',metadata:{
+                model:'jimeng-local::next_model',vquality:'720',seconds:'5',
+                taskId:root.dataset.taskId,assetId:'original-asset'
+            }}]};
+        }},
+    };
+    const compose=(canvasId='fixture')=>results.VideoResult({host:viewer,canvasId,nodeId:'video',
+        panel:{root:{querySelector:selector=>selector==='.canvas-node-composer-footer' ? footer : null}}});
+    const dispose=results.watchJimengResults(viewer);
+    async function render() {
+        observer([{type:'attributes',target:root}]);
+        scheduledScan();
+        await new Promise(done=>setImmediate(done));
+    }
+    await render();
+    assert.deepEqual(requests,[{canvasId:'fixture',nodeId:'video',taskId:'original',assetId:'original-asset'}]);
+    assert.equal(headerBadge.textContent,'成片 480P · 4 秒');
+    assert.match(headerBadge.title,/640×640/);
+    assert.match(headerBadge.title,/已核对即梦回执/);
+    assert.equal(compose().target,footer);
+    assert.equal(compose().component.children[1].children[0],'Seedance 2.6 Flash · 480P · 4 秒 · 640×640');
+    assert.equal(compose().component.children[2].children[0],'下次生成 ↓');
+    assert.equal(compose('other'),null);
+    await render();
+    assert.equal(requests.length,1,'unchanged node does not poll');
+    root.dataset.taskId='slow';
+    await render();
+    assert.equal(headerBadge.isConnected,false);
+    root.dataset.taskId='foreign';
+    await render();
+    resolveOld();
+    await new Promise(done=>setImmediate(done));
+    assert.equal(compose(),null,'ignore a delayed receipt after changing tasks');
+    assert.equal(headerBadge.isConnected,false);
+    root.dataset.taskId='latest';
+    await render();
+    assert.equal(headerBadge.isConnected,true);
+    root.dataset.nodeStatus='loading';
+    await render();
+    assert.equal(headerBadge.isConnected,false);
+    assert.equal(compose(),null);
+    assert.match(results.describeVideoResult({...incoming,verified:false}).hint,/回执待核对/);
+    assert.match(results.describeVideoResult({...incoming,requested:'720p'}).hint,/提交档位 720P/);
+    dispose();
+}

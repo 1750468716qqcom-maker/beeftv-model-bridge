@@ -14,7 +14,8 @@ def example_models():
     profiles = {}
     specs = {}
     for name in ("seedream_5.5", "seedream_5.0_pro", "jm_image_model_yc_mj82",
-                 "seedance_2.5", "dreamina_vidu_q3", "dreamina_vidu_q4", "dreamina_happywan",
+                 "seedance_2.5", "seedance_2.6_flash", "seedance_pro_fast",
+                 "dreamina_vidu_q3", "dreamina_vidu_q4", "dreamina_happywan",
                  "dreamina_unpriced", "unpriced"):
         video = name.startswith(("seedance", "dreamina"))
         kind = "video" if video else "image"
@@ -28,6 +29,9 @@ def example_models():
             }
             if name != "dreamina_vidu_q4":
                 modes.append({"name": "t2v"})
+            if name == "seedance_pro_fast":
+                cap["resolutions"] = ["720P", "1080P"]
+                cap["duration"]["min"] = 5
             references = [("first_last_frame", 2, 2), ("first_last_frame", 1, 1), ("m2v", 1, 50)]
         else:
             cap = {
@@ -93,7 +97,10 @@ class PricingTests(unittest.TestCase):
             self.assertEqual(package, self.target / "beeftv-plugin-canvas-costs")
             self.assertEqual({p.name for p in package.iterdir()}, {"package.json", "client.js"})
             manifest = json.loads((package / "package.json").read_text("utf8"))
-            self.assertEqual(manifest["beeftv"]["permissions"], ["canvas.read", "ui.slot"])
+            expected = ["canvas.read", "ui.slot"]
+            if saved:
+                expected.append("canvas.write")
+            self.assertEqual(manifest["beeftv"]["permissions"], expected)
             client = (package / manifest["beeftv"]["client"]).read_text("utf8")
             self.assertNotIn("excluded-field", client)
             self.assertNotIn(str(self.target), client)

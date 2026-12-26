@@ -204,14 +204,17 @@ function createMemberUI(host) {
     function Catalog({account}) {
         const [filter, setFilter] = useState('all');
         const [search, setSearch] = useState('');
+        const supports480 = m => m.kind==='video' && m.resolutions?.some(r => resolutionId(r)==='480p');
         const choices = [
             ['all', '全部', () => true], ['image', '生图 ' + account.images, m => m.kind === 'image'],
             ['video', '视频 ' + account.videos, m => m.kind === 'video'],
+            ['480p', '480P '+account.models.filter(supports480).length, supports480],
             ['clips', '可参考视频', m => m.maxVideos > 0], ['sounds', '可参考音频', m => m.maxAudios > 0],
         ];
         const include = choices.find(([id]) => id === filter)[2];
         const query = search.trim().toLowerCase();
-        const models = account.models.filter(m => include(m) && (m.name + ' ' + m.id).toLowerCase().includes(query));
+        const models = account.models.filter(m => include(m) &&
+            [m.name, m.id, ...(m.resolutions || [])].join(' ').toLowerCase().includes(query));
         return h('section', null,
             h('div', {className: 'jm-row'}, h('h2', null, '可用模型'), h('span', {className: 'jm-muted'}, '参考素材上限')),
             h('input', {type: 'search', className: 'jm-search', placeholder: '搜索名称或型号', 'aria-label': '搜索即梦模型',
@@ -224,6 +227,8 @@ function createMemberUI(host) {
                 return h('li', {key: model.id},
                     h('div', {className: 'jm-row'}, h('span', {className: 'jm-name', title: model.id}, model.menu || model.name || model.id),
                         h('span', {className: 'jm-muted'}, model.kind === 'image' ? '生图' : '视频')),
+                    model.kind==='video' && model.resolutions?.length>0 &&
+                        h('div',{className:'jm-muted'},model.resolutions.map(r=>r.toUpperCase()).join(' · ')),
                     h('div', {className: 'jm-actions'}, limits.filter(([, n]) => n > 0).map(([name, n, unit]) =>
                         h('span', {key: name, className: 'jm-chip'}, name + ' ' + n + ' ' + unit))));
             })) : h('p', {className: 'jm-muted'}, account.models.length ? '没有匹配的模型' : '请同步模型目录。'));
@@ -261,6 +266,11 @@ function createMemberUI(host) {
             h('p', {className: 'jm-muted'}, '报价为积分上限，实际扣费和退回以即梦结算为准。'),
             account.recent.length ? h('ul', {className: 'jm-list'}, account.recent.slice(0,limit).map((job, index) => {
                 const amount = numberOrNull(job.quoted);
+                const specs = job.kind==='video' && job.resolution ? [
+                    (job.verified ? '即梦成片 ' : '提交 ')+job.resolution.toUpperCase(),
+                    job.seconds ? job.seconds+' 秒' : '',
+                    job.width && job.height ? job.width+'×'+job.height : '',
+                ].filter(Boolean).join(' · ') : '';
                 const elapsed = job.finishedAt > job.created ? job.finishedAt - job.created : 0;
                 const warning = ['failed', 'blocked', 'unknown'].includes(job.status);
                 const result=job.downloadPending ? '等待取回' :
@@ -268,6 +278,7 @@ function createMemberUI(host) {
                 return h('li', {key: job.id || index},
                     h('div', {className: 'jm-row'}, h('span', {className: 'jm-name'}, names.get(job.model) || job.model),
                         h('span', {className: warning ? 'jm-warning' : ''}, states[job.status] || '待核实')),
+                    specs && h('div', {className:'jm-muted'}, specs),
                     h('div', {className: 'jm-row jm-muted'}, h('span', null, clock(job.created, true),
                         elapsed ? ' · 本次 ' + (elapsed >= 60 ? Math.floor(elapsed / 60) + '分' : '') + elapsed % 60 + '秒' : ''),
                         h('span', null, amount == null ? '无报价记录' : '报价上限 ' + amount + ' 积分')),

@@ -14,7 +14,7 @@ FILES = (
     "apijd/jd_quote.py", "apijd/menu.py", "apijd/mj.py", "apijd/rates.py", "apijd/station.py",
     "apijd/supported.py", "apijd/sync.py", "apijd/video_caps.py", "apijd/video_wire.py",
     "pricing/__init__.py", "pricing/build.py", "pricing/display.js", "pricing/jimeng-rates.json",
-    "pricing/prices.js", "pricing/account.js", "pricing/retry.js",
+    "pricing/prices.js", "pricing/account.js", "pricing/retry.js", "pricing/video-result.js",
 )
 
 

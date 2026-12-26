@@ -121,7 +121,8 @@ async def configure(root, state, change, check_only, stack):
         if "jimeng" in sources:
             profiles, specs = member_models()
             import bridge
-            from integration.recovery import recover
+            from integration.recovery import find_video, recover
+            bridge.accounts.find_video = lambda body: find_video(cli, client, body)
             bridge.api.retrieval.reconnect = lambda job, files, manual=False: recover(
                 cli, client, job, files, manual=manual)
             manifests.append(await bt.video_manifest(call))

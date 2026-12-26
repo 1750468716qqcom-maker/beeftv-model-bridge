@@ -89,6 +89,12 @@ const css = [
     '.bt-duration button{cursor:pointer;background:color-mix(in srgb,#14b8a6 10%,transparent)}',
     '.bt-duration button:disabled{cursor:default;opacity:.68}',
     '.bt-duration small{opacity:.75;font-size:12px}',
+    '.bt-480{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;margin:5px 0 9px;font-size:12px}',
+    '.bt-480 button{appearance:none;cursor:pointer;padding:5px 9px;border:1px solid color-mix(in srgb,#0d9488 40%,transparent);background:color-mix(in srgb,#14b8a6 10%,transparent);border-radius:7px;color:inherit;font:inherit;white-space:normal}',
+    '.bt-480 button:hover:not(:disabled){background:color-mix(in srgb,#14b8a6 18%,transparent)}',
+    '.bt-480 button:disabled{cursor:default;opacity:.72}',
+    '.bt-480 [role=status]{flex-basis:100%;line-height:1.5}',
+    '.canvas-node-composer-model:has(.bt-cost-model) span[title^="第三方渠道：即梦会员 2K/720"]{display:none}',
     '.canvas-model-picker-label:has(> .bt-cost-model) > .truncate{display:none}',
     '.bt-cost-model{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}',
 ].join('\n');
@@ -101,6 +107,48 @@ function panelColor(root) {
         node=node.parentElement;
     }
     return 'Canvas';
+}
+
+function video480Plan(model, input) {
+    const source = selectedModel(model, 'video');
+    if (!source || source.channel!=='jimeng-local' || input.automatic || input.unverified) return null;
+    const supports480 = rule => rule?.resolutions?.some(value => resolutionId(value)==='480p');
+    const same = supports480(source);
+    const target = same ? model.split('::').at(-1) : 'seedance_2.6_flash';
+    const key = 'jimeng-local::'+target;
+    const rule = selectedModel(key, 'video');
+    if (!supports480(rule)) return null;
+    const seconds = rule.duration.min;
+    const next = {...input,resolution:'480p',count:1,seconds};
+    const price = estimate(rule,next);
+    if (!Number.isSafeInteger(price.amount) || price.amount<=0 || price.pending) return null;
+    const patch = {vquality:'480p',seconds:String(seconds),count:1};
+    if (!same) patch.model = key;
+    const active = same && input.resolution==='480p' && input.seconds===seconds && (input.count ?? 1)===1;
+    const label = (same ? '' : '切到 '+rule.name.replace(/^即梦\s*/, '')+' · ')+'480P · '+seconds+' 秒 · 1 条';
+    return {active,patch,label,price:price.label,model:key};
+}
+
+async function configure480(host, canvasId, nodeId, model, plan) {
+    const read = () => host.ops.call('canvas.nodes.get',{canvasId,nodeIds:[nodeId]});
+    const before = await read();
+    const node = before.nodes?.find(n=>n.id===nodeId);
+    const m = node?.metadata;
+    const key = 'jimeng-local::'+model.split('::').at(-1);
+    if (before.canvasId!==canvasId || host.context.getCanvasId()!==canvasId || node?.type!=='video' ||
+        !before.revision || m?.model!==key || ['running','queued'].includes(m.taskStatus) ||
+        ['loading','generating'].includes(m.status)) {
+        throw Error('画布参数已变化，请重新打开设置。');
+    }
+    await host.ops.call('canvas.node.configure',{
+        canvasId,nodeId,kind:'video',expectedRevision:before.revision,patch:plan.patch
+    });
+    const after = await read();
+    const saved = after.nodes?.find(n=>n.id===nodeId)?.metadata;
+    if (saved?.model!==plan.model || resolutionId(saved.vquality)!=='480p' ||
+        String(saved.seconds)!==plan.patch.seconds || Number(saved.count ?? 1)!==1) {
+        throw Error('请重新核对画布参数。');
+    }
 }
 
 // The host applies prompt skills before its submit hook. Only attach a limit to
@@ -136,9 +184,35 @@ export function activate(host) {
     const member=memberEnabled ? createMemberUI(host) : null;
     const clicks=member && canvasClicks(host, member.registerClick);
     const stopRetryWatch=member && watchJimengRetries(host, member.registerClick);
+    const stopResults=member && watchJimengResults(host);
     const style = document.createElement('style');
     style.textContent=css;
     document.head.appendChild(style);
+
+    function Video480({canvasId, nodeId, model, input}) {
+        const [busy,setBusy]=useState(false);
+        const [failed,setFailed]=useState(false);
+        const plan=video480Plan(model,input);
+        if (!plan || plan.active || !host.ops || !canvasId) return null;
+        async function apply(e) {
+            e.stopPropagation();
+            if (!e.isTrusted || busy) return;
+            setBusy(true);
+            setFailed(false);
+            try {
+                await configure480(host,canvasId,nodeId,model,plan);
+            } catch {
+                setFailed(true);
+            } finally {
+                setBusy(false);
+            }
+        }
+        return h('div',{className:'bt-480','data-canvas-no-drag':'',onPointerDown:e=>e.stopPropagation()},
+            h('button',{type:'button',disabled:busy,onClick:apply,
+                title:'仅设置本节点的测试参数，点击生成后才会提交。'},
+                busy ? '正在设置…' : plan.label+' · '+plan.price),
+            failed && h('span',{role:'status'},'参数尚未核实，请重新打开视频设置。'));
+    }
 
     function Duration({popup,seconds,rule}) {
         const [draft,setDraft]=useState(null);
@@ -378,12 +452,14 @@ export function activate(host) {
                 account && h('span',{className:'bt-balance'},balanceLabel(account)));
         return h(Fragment,null,
             h('span',{ref:anchor,hidden:true}),
+            isMember && rule.kind==='video' && h(VideoResult,{host,canvasId,nodeId:props.nodeId,panel}),
             panel.submit && portal ? portal(badge,panel.submit) : badge,
             open && portal && priceButton.current && portal(h(Details,{anchor:priceButton.current,quote,rule,account,
                 override:custom,onLimit:value=>setOverride({key:limitKey,value}),
                 onClose:()=>setOpen(false),voiceSeconds,onSeconds:setSeconds}),document.body),
             panel.popup && portal && portal(h('div',{className:'bt-estimate-foot','aria-live':'polite',title:explanation},
                 rule.kind==='video' && !input.automatic && h(Duration,{popup:panel.popup,seconds:input.seconds,rule}),
+                isMember && rule.kind==='video' && h(Video480,{canvasId,nodeId:props.nodeId,model:props.model,input}),
                 h(Price,{quote,origin:caption}),
                 quote.frameHint && h('div',{className:'bt-estimate-formula'},quote.frameHint),
                 h(Balance,{account,quote}),
@@ -396,5 +472,5 @@ export function activate(host) {
     const detach=host.contribute('canvas.promptActions',{
         id:'cost-for-selection',label:'费用预估',nodeTypes:['image','video','audio'],order:-80,component:ComposerCost
     });
-    return ()=>{stopRetryWatch?.();clicks?.dispose();member?.dispose();detach?.();style.remove();};
+    return ()=>{stopResults?.();stopRetryWatch?.();clicks?.dispose();member?.dispose();detach?.();style.remove();};
 }

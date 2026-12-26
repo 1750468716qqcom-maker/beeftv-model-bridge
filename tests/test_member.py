@@ -66,6 +66,7 @@ class MemberTests(unittest.TestCase):
         status = reply.json()
         self.assertEqual((status["state"], status["credits"], status["vip"]), ("ready", 72, True))
         self.assertEqual(status["models"][0]["id"], "sample")
+        self.assertEqual(status["models"][0]["resolutions"], ["2K", "4K"])
         self.assertNotIn("sample-a", reply.text)
         self.assertNotIn(self.owner, reply.text)
         pinned = {"profile": "default", "owner": self.owner}
@@ -89,6 +90,68 @@ class MemberTests(unittest.TestCase):
             self.assertNotIn("credits", result.text)
         self.lookup.assert_not_called()
         self.assertFalse(self.session.switching)
+
+    def video_fixture(self):
+        self.member.bind_current()
+        job = {"id": self.cli.uid(), "owner": self.owner, "kind": "video", "model": "sample_video",
+               "display_name": "示例视频", "status": "completed", "size": "480p", "seconds": 4, "count": 1,
+               "project": "personal", "resources": ["movie"], "quoted": 8, "created": 1,
+               "nodeKey": self.cli.digest(b"node"), "canvasKey": self.cli.digest(b"canvas")}
+        self.jobs.record(job)
+        self.view.find_video = Mock(return_value={"id": job["id"], "model": job["model"]})
+        return job
+
+    def get_video(self, **changes):
+        body = {"canvasId": "canvas", "nodeId": "node", "assetId": "asset", "taskId": "task", **changes}
+        result = self.client.post("/member/video", json=body, headers=DESKTOP)
+        self.assertEqual(result.status_code, 200)
+        return result.json()["video"]
+
+    def test_video_reads_original_tier_and_caches_only_public_fields(self):
+        job = self.video_fixture()
+        resource = {"resourceId": "movie", "sourceProjectId": "personal", "type": "video", "status": "success",
+                    "video": {"resolution": "480p", "width": 640, "height": 640, "durationSeconds": 4.064},
+                    "source": "private"}
+        with patch.object(self.member, "call", return_value=resource) as lookup:
+            video = self.get_video()
+            self.assertEqual(video, {"model":"sample_video", "name":"示例视频", "resolution":"480p", "seconds":4,
+                                     "width":640, "height":640, "verified":True, "quoted":8, "requested":"480p"})
+            self.assertEqual(self.get_video(), video)
+            lookup.assert_called_once_with("resource","get","movie","--project-id","personal",
+                                           profile="default",timeout=8)
+        saved = self.jobs.read_job(job["id"])
+        self.assertNotIn("private", str(saved["videoSpec"]))
+        recent = self.view.read()["recent"][0]
+        for field in ("verified", "resolution", "seconds", "width", "height", "requested"):
+            self.assertEqual(recent[field], video[field])
+
+    def test_video_tier_falls_back_to_request_without_verification(self):
+        job = self.video_fixture()
+        resource = {"resourceId":"movie", "sourceProjectId":"personal", "type":"video", "status":"success",
+                    "video":{"resolution":"720p","width":1280,"height":720}}
+        with patch.object(self.member,"call",side_effect=[
+                self.cli.Problem("offline"), dict(resource, resourceId="fake"),
+                dict(resource, sourceProjectId="other"), dict(resource, submitId="wrong"), resource]):
+            for _ in range(4):
+                video = self.get_video()
+                self.assertFalse(video["verified"])
+                self.assertEqual(video["resolution"], "480p")
+                self.assertIsNone(video["width"])
+                self.assertNotIn("videoSpec", self.jobs.read_job(job["id"]))
+            video = self.get_video()
+            self.assertEqual((video["resolution"],video["requested"],video["verified"]), ("720p","480p",True))
+
+    def test_video_rejects_foreign_account_or_mismatched_source(self):
+        job = self.video_fixture()
+        self.assertIsNone(self.get_video(canvasId="other"))
+        self.assertIsNone(self.get_video(nodeId="other"))
+        for change in ({"kind":"image"}, {"status":"failed"}, {"owner":"other"}, {"model":"different"}):
+            with self.subTest(change=change):
+                self.jobs.record(dict(job, **change))
+                self.assertIsNone(self.get_video())
+        self.member.call.assert_not_called()
+        self.view.find_video.return_value = None
+        self.assertIsNone(self.get_video())
 
     def pending_login(self, outcome):
         # Run the background target ourselves after the view and session locks release.

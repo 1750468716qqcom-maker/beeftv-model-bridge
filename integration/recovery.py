@@ -2,6 +2,7 @@
 from hashlib import sha256
 import json
 import os
+import re
 import subprocess
 from uuid import UUID
 
@@ -50,6 +51,41 @@ def _node(call, task):
             or meta.get("taskClientOperationId") != task["clientOperationId"]):
         return None
     return doc["revision"], meta
+
+
+def find_video(cli, env, body):
+    """Resolve a displayed asset to a successful original task, independent of draft settings."""
+    try:
+        canvas, node, task_id, asset = (body[k] for k in ("canvasId", "nodeId", "taskId", "assetId"))
+        if not all(isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_:.~-]{1,256}", v)
+                   for v in (canvas, node, task_id, asset)):
+            return None
+
+        def call(*args, **kwargs):
+            return _invoke(cli, env, *args, **kwargs)
+
+        rows = call("business", "call", "--tool", "business_get_tasks",
+                    params={"query": {"projectId": canvas, "ids": task_id}})
+        if len(rows) != 1:
+            return None
+        task = rows[0]
+        provider = task["providerRequestId"]
+        model = task["model"].removeprefix("jimeng-local::")
+        if (task["id"] != task_id or task["projectId"] != canvas or task["clientContext"]["nodeId"] != node
+                or task["status"] != "succeeded" or task.get("resultState") != "READY"
+                or not model or str(UUID(provider)) != provider
+                or not _matches({"id": provider, "model": model, "kind": "video"}, task)):
+            return None
+        matches = [item for item in task["outputs"] if item.get("materializedAssetId") == asset]
+        if (len(matches) != 1 or matches[0].get("mediaType") != "video"
+                or (matches[0].get("targetBinding") or {}).get("nodeId") != node):
+            return None
+        current = _node(call, task)
+        if not current or current[1].get("assetId") != asset:
+            return None
+        return {"id": provider, "model": model}
+    except (OSError, subprocess.SubprocessError, ValueError, AttributeError, TypeError, KeyError, IndexError):
+        return None
 
 
 def _has_media(meta):

@@ -1,5 +1,6 @@
 """BeefTV's local account view. The official CLI owns login and account credentials."""
 import os
+import re
 import secrets
 import threading
 import time
@@ -12,11 +13,12 @@ import catalog
 import dreamina
 import artifacts
 from dreamina import DATA, Problem, binding, call, personal_space, project_file
-from jobs import ACTIVE, failure_details, load, read_job, save
+from jobs import ACTIVE, failure_details, load, read_job, record, record_lock, save
 
 ORIGINS = {"http://wails.localhost", "https://wails.localhost"}
 ROUTES = {"/member/status": "GET", "/member/login": "POST", "/member/sync": "POST",
-          "/member/intent": "POST", "/member/recover": "POST", "/member/open": "POST"}
+          "/member/intent": "POST", "/member/recover": "POST", "/member/open": "POST",
+          "/member/video": "POST"}
 
 
 def desktop_client(port):
@@ -58,6 +60,35 @@ def old_failure(job):
     return _known_failures[key]
 
 
+def video_fields(job):
+    """Use the provider's tier. A square 480p clip can have 640 x 640 pixels."""
+    saved = job.get("videoSpec") or {}
+    resources = job.get("resources") or []
+    verified = bool(job["status"] == "completed" and resources and saved.get("resourceId") == resources[0])
+    return {"requested": job.get("size"), "resolution": saved["resolution"] if verified else job.get("size"),
+            "seconds": job.get("seconds"), "verified": verified,
+            "width": saved.get("width") if verified else None, "height": saved.get("height") if verified else None}
+
+
+def video_spec(job, profile):
+    resource = job["resources"][0]
+    try:
+        result = call("resource", "get", resource, "--project-id", job["project"], profile=profile, timeout=8)
+    except Problem:
+        return None
+    if (result.get("resourceId") != resource or result.get("sourceProjectId") != job["project"]
+            or result.get("submitId", job["id"]) != job["id"] or result.get("type") != "video"
+            or result.get("status") not in ("success", "succeeded", "completed")):
+        return None
+    video = result.get("video") or {}
+    width, height = video.get("width"), video.get("height")
+    resolution = video.get("resolution")
+    if (not isinstance(resolution, str) or not re.fullmatch(r"[0-9]{1,5}(?:[.][0-9])?[pPkK]", resolution)
+            or type(width) is not int or type(height) is not int or min(width, height) < 1):
+        return None
+    return {"resourceId": resource, "resolution": resolution, "width": width, "height": height}
+
+
 def recent(owner):
     folder = DATA / "tasks"
     canvas = project_file(owner)
@@ -71,6 +102,8 @@ def recent(owner):
             row = {k: job.get(k) for k in ("id", "model", "created", "status", "quoted", "finishedAt",
                                            "saved", "restored", "count", "kind", "downloadPending")}
             row["recoverable"] = row["status"] in ACTIVE or row["status"] == "completed" or bool(job.get("partial"))
+            if row["kind"] == "video":
+                row.update(video_fields(job))
             error = job.get("error") or {}
             if job.get("downloadPending"):
                 row["reason"] = "成品下载中断，正在按原任务号重试。"
@@ -100,8 +133,11 @@ def model_rows(profiles, specs):
     result = []
     for key, profile in profiles.items():
         kind = profile["capability"]
-        refs = profile["capabilityConfig"][kind]["references"]
+        config = profile["capabilityConfig"][kind]
+        refs = config["references"]
+        levels = config.get("resolutions") if kind == "video" else config.get("quality", {}).get("values")
         result.append({"id": key, "kind": kind, "name": specs[key].get("displayName") or key,
+                       "resolutions": levels or [],
                        "menu": profile["displayName"], "maxImages": refs.get("maxImages", 0),
                        "maxVideos": refs.get("maxVideos", 0), "maxAudios": refs.get("maxAudios", 0)})
     return result
@@ -112,11 +148,45 @@ class Member:
         self.session = session
         self.lock = threading.Lock()
         self.sync_models = None
+        self.find_video = None
         self.saved = None
         self.message = ""
         self.checked = 0
         self.desktop_seen = 0
         self.last_sync = 0
+
+    def video(self, body):
+        if self.session.switching or not self.find_video:
+            return None
+        account = binding()
+        if not account.get("owner"):
+            return None
+        target = self.find_video(body)
+        if not target:
+            return None
+        job = read_job(target["id"])
+        if (job["id"] != target["id"] or job["model"] != target["model"]
+                or job.get("owner", account["owner"]) != account["owner"]
+                or job["kind"] != "video" or job["status"] != "completed"
+                or job.get("count") != 1 or len(job.get("resources") or []) != 1):
+            return None
+        for field, key in (("canvasKey", "canvasId"), ("nodeKey", "nodeId")):
+            if field in job and job[field] != dreamina.digest(body[key].encode()):
+                return None
+        if not video_fields(job)["verified"]:
+            spec = video_spec(job, account["profile"])
+            if spec:
+                with record_lock:
+                    current = read_job(job["id"])
+                    if current.get("resources") != job["resources"] or current["status"] != "completed":
+                        return None
+                    record(current, videoSpec=spec)
+                    self.saved = None
+                    job = current
+        if self.session.switching or binding() != account:
+            return None
+        return {"model": job["model"], "name": job.get("display_name") or job["model"],
+                "quoted": job.get("quoted"), **video_fields(job)}
 
     def read(self, force=False, sync=False):
         with self.lock:
@@ -237,6 +307,13 @@ def install(app, session, retrieval=None):
     @app.get("/member/status")
     def status(refresh: bool = False):
         return member.read(force=refresh)
+
+    @app.post("/member/video")
+    def video(body: dict):
+        try:
+            return {"video": member.video(body)}
+        except (Problem, OSError, ValueError, KeyError, TypeError, AttributeError):
+            return {"video": None}
 
     @app.post("/member/intent")
     def intent(body: dict):
