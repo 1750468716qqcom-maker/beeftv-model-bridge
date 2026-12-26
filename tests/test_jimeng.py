@@ -50,7 +50,8 @@ class JimengTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         directory = cls.enterClassContext(tempfile.TemporaryDirectory())
-        cls.root = Path(directory)
+        # Windows runners may spell the temporary folder with its 8.3 alias.
+        cls.root = Path(directory).resolve()
         cls.enterClassContext(patch.dict(os.environ, BTV_BRIDGE_HOME=directory,
                                          DREAMINA_CLI=str(cls.root / "missing-cli.exe")))
         cls.enterClassContext(patch.object(sys, "path", [str(MODULE_DIR), *sys.path]))
