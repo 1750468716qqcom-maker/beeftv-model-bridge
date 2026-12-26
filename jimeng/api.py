@@ -66,7 +66,8 @@ beef = APIRouter(prefix="/beeftv/v1", dependencies=[Depends(authorize)])
 @app.exception_handler(Problem)
 async def problem_response(request, exc):
     if request.url.path.startswith("/beeftv/") and exc.error.get("code") in (
-            "account_changed", "insufficient_credits", "over_budget", "budget_disabled"):
+            "account_changed", "insufficient_credits", "over_budget", "budget_disabled", "plan_mismatch",
+            "draft_changed", "selection_mismatch", "frame_ratio_mismatch", "frame_size_unknown"):
         return JSONResponse({"error": {"code": exc.error["code"], "message": exc.error["message"]}}, status_code=403)
     return JSONResponse({"error": exc.error}, status_code=exc.status)
 
@@ -248,6 +249,11 @@ def beef_image_size(body, spec, flags, quality):
     if ratio and ratio not in allowed and custom:
         level = body.get("resolution") or default_resolution("image", flags["--resolution"])
         body["size"] = custom_image_pixels(ratio, level, constraints)
+        width, height = ratio_parts(body["size"])
+        a, b = ratio_parts(ratio)
+        if width * b != height * a:
+            raise Problem("该画幅无法在所选画质下精确表示，请调整比例或使用指定像素。", 400, "selection_mismatch")
+        body["_custom_selection"] = (level, ratio)
         for key in ("aspect_ratio", "ratio", "resolution"):
             body.pop(key, None)
             metadata.pop(key, None)
@@ -256,6 +262,8 @@ def beef_image_size(body, spec, flags, quality):
 
 
 def beef_video_roles(refs, modes, operation):
+    if operation == "text_to_video" and refs:
+        raise Problem("文生视频模式收到参考素材，请核对节点的参考模式。", 400, "selection_mismatch")
     if not refs:
         if operation in ("reference_to_video", "audio_to_video", "video_to_video", "image_to_video"):
             raise Problem("未收到参考素材，请核对视频节点连线和参考模式。")
@@ -296,6 +304,11 @@ def beef_video_input(body, item, refs, resolution):
     modes = item["modes"]
     beef_video_roles(refs, modes, body.get("operation"))
     mode = choose_mode("video", refs or [])
+    expected_mode = {"text_to_video":"t2v", "image_to_video":"first_last_frame",
+                     "reference_to_video":"m2v", "video_to_video":"m2v", "audio_to_video":"m2v"}
+    operation = body.get("operation")
+    if operation and expected_mode.get(operation) != mode:
+        raise Problem("画布指定的参考模式与收到的素材不一致，请核对首尾帧或全能参考。", 400, "selection_mismatch")
     selected = next((m for m in modes if m["name"] == mode and
                      m["references"]["min"] <= len(refs or []) <= m["references"]["max"]), None)
     if selected is None:
@@ -333,6 +346,7 @@ def beef_video_input(body, item, refs, resolution):
 
 
 def beef_input(body, kind, refs=None):
+    body.pop("_custom_selection", None)
     metadata = body.get("metadata") or {}
     for container in (body, metadata):
         for key in ("aspect_ratio", "ratio", "resolution", "resolution_name"):
@@ -461,10 +475,43 @@ async def parse_input(request):
     return body, refs
 
 
+def require_explicit_settings(body, kind):
+    """Never replace a missing selection with a provider's default tier or duration."""
+    metadata = body.get("metadata") or {}
+    model = body.get("model")
+    if not isinstance(model, str) or not model.strip():
+        raise Problem("画布未传入模型，请重新选择模型。", 400, "selection_mismatch")
+    size = str(body.get("size") or "").lower().replace("×", "x")
+    ratios = [str(value).replace("：", ":").replace(" ", "") for value in (
+        body.get("ratio"), body.get("aspect_ratio"), metadata.get("ratio"), size if ":" in size else None
+    ) if value]
+    if len(set(ratios)) > 1:
+        raise Problem("画幅参数互相冲突，请核对所选比例。", 400, "selection_mismatch")
+    pixels = re.fullmatch(r"[1-9]\d{1,4}x[1-9]\d{1,4}", size)
+    if not pixels and (not ratios or not re.fullmatch(r"[1-9]\d*:[1-9]\d*", ratios[0])):
+        raise Problem("画布未传入明确的比例，请重新选择画幅。", 400, "selection_mismatch")
+    levels = [str(value).strip().lower() for value in (
+        body.get("resolution"), metadata.get("resolution"), body.get("resolution_name"),
+        metadata.get("resolution_name"), body.get("quality") if kind == "image" else None
+    ) if value and str(value).lower() not in ("auto", "adaptive", "standard")]
+    if not levels and not (pixels and kind == "image"):
+        raise Problem("画布未传入分辨率，已停止提交。", 400, "selection_mismatch")
+    if len({level.removesuffix("p") for level in levels}) > 1:
+        raise Problem("分辨率参数互相冲突，请核对画质。", 400, "selection_mismatch")
+    if kind == "video":
+        durations = {str(body[k]) for k in ("seconds", "duration", "duration_seconds") if k in body}
+        if len(durations) != 1 or not re.fullmatch("[1-9][0-9]*", next(iter(durations))):
+            raise Problem("画布没有传入唯一有效的视频时长。", 400, "selection_mismatch")
+    if "n" in body and "count" in body and str(body["n"]) != str(body["count"]):
+        raise Problem("生成数量互相冲突，请核对数量。", 400, "selection_mismatch")
+
+
 async def submit(request, kind):
     body, refs = await parse_input(request)
     through_beef = request.url.path.startswith("/beeftv/")
     if through_beef:
+        if body.get("dry_run", False) not in (True, "true"):
+            require_explicit_settings(body, kind)
         await run_in_threadpool(beef_input, body, kind, refs)
     if request.url.path.endswith("/edits") and not refs:
         raise Problem("图片编辑需要参考图。")

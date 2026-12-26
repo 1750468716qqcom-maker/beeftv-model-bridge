@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 
 const source = readFileSync(process.argv[2], 'utf8');
-const code = source + '\nexport { selectedModel, summaryValues, frameRatio, collectInputs, video480Plan, configure480 };';
+const code = source + '\nexport { selectedModel, summaryValues, frameRatio, collectInputs, video480Plan, configureVideo, framePreset };';
 const client = await import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'));
 
 function quote(id, summary, options = {}, channel = 'jimeng-local') {
@@ -35,13 +35,16 @@ assert.equal(client.selectedModel('jimeng-local::seedance_2.5', 'image'), null);
         assert.equal(params.expectedRevision,17);
         Object.assign(metadata,params.patch);
     }}};
-    await client.configure480(host,'canvas','v',fast,plan);
+    await client.configureVideo(host,'canvas','v',fast,plan.patch);
     assert.deepEqual(calls,['canvas.nodes.get','canvas.node.configure','canvas.nodes.get']);
     assert.equal(metadata.assetId,'old');
     assert.equal(metadata.taskId,'original');
     assert.equal(metadata.videoStartFrameNodeId,'source');
-    await assert.rejects(client.configure480(host,'canvas','v',fast,plan));
+    await assert.rejects(client.configureVideo(host,'canvas','v',fast,plan.patch));
     assert.equal(calls.filter(op=>op==='canvas.node.configure').length,1);
+    await client.configureVideo(host,'canvas','v',flash,{size:'1:1'});
+    assert.equal(metadata.size,'1:1');
+    assert.equal(metadata.vquality,'480p');
 }
 for (const [resolution, points] of [['480P',60], ['720P',100], ['1080P',240], ['4K',495]]) {
     const result = quote('seedance_2.5', resolution + ' · 16:9 · 5s');
@@ -57,6 +60,15 @@ const square = quote('dreamina_vidu_q3', frame, singleFrame);
 assert.match(square.context, /随首帧 1:1/);
 assert.match(square.frameHint, /16:9.+全能参考/);
 assert.equal(square.amount, 195);
+assert.equal(square.blocked,true);
+assert.equal(square.mode,'first_last_frame');
+assert.equal(client.framePreset(854,480,['16:9','1:1']),'16:9');
+assert.equal(client.framePreset(640,640,['16:9','1:1']),'1:1');
+const matching = quote('seedance_2.6_flash','480P · 16:9 · 4s',{images:1,frameRatios:['16:9']});
+assert.equal(matching.blocked,undefined);
+const allRefs = quote('seedance_2.6_flash','480P · 16:9 · 4s',{images:1,allReferences:true,frameRatios:['1:1']});
+assert.equal(allRefs.mode,'m2v');
+assert.equal(allRefs.blocked,undefined);
 assert.match(quote('dreamina_vidu_q3', frame, {images:1}).context, /随首帧 ·/);
 assert.equal(client.frameRatio(undefined,1080), '');
 const wide = client.frameRatio(1920,1080);
@@ -249,7 +261,7 @@ assert.equal(intents.length,1,'covered and untrusted clicks are ignored');
 click(gesture);
 assert.equal(intents.length,2);
 assert.deepEqual(intents[1],{...selection,method:'POST',model:'seedance_2.5',prompt:'retry prompt',
-    accountSession:'two',canvasId:'fixture',retry:true});
+    accountSession:'two',canvasId:'fixture',mode:'first_last_frame',retry:true});
 tick();
 assert.equal(clock.dataset.jmRetryTime,undefined);
 Object.assign(root.dataset,{taskStatus:'queued',nodeStatus:'loading'});
@@ -319,8 +331,23 @@ inputHandlers.get('click')(submitEvent);
 await transform(context);
 await transform(context);
 assert.equal(intents.length,3);
-assert.deepEqual(intents[2],{...selection,method:'POST',model:'seedance_2.5',images:0,canvasId:'fixture',
+assert.deepEqual(intents[2],{...selection,method:'POST',model:'seedance_2.5',images:0,canvasId:'fixture',mode:'t2v',
     prompt:context.prompt,accountSession:'two'});
+const activePanel=state.find(item=>item?.root===composer);
+activePanel.refs=[{kind:'image',nodeId:'square'}];
+const loaded=state.find(item=>typeof item?.nodes?.set==='function');
+loaded.key=JSON.stringify(['fixture',['square'],[[null,null]]]);
+loaded.nodes.set('square',{type:'image',frameRatio:'1:1'});
+cursor=0;
+promptAction.type(promptAction.props);
+layout.splice(0).forEach(fn=>fn());
+let prevented=0;
+const conflict={...submitEvent,preventDefault(){prevented++;},stopImmediatePropagation(){}};
+inputHandlers.get('click')(conflict);
+inputHandlers.get('keydown')({...conflict,type:'keydown',key:'Enter'});
+assert.equal(prevented,2);
+await transform(context);
+assert.equal(intents.length,3,'a mismatched first frame cannot authorize a run');
 deactivate();
 assert.equal(slots.size,0);
 

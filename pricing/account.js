@@ -147,7 +147,7 @@ function createMemberUI(host) {
                 account = normalize(await response.json());
             }
             const accountSession = selection.accountSession || account.accountSession;
-            if (disposed || !accountSession || !account.perClick || accountSession !== account.accountSession) return;
+            if (disposed || !accountSession || accountSession !== account.accountSession) return;
             const model = selection.model.split('::').at(-1);
             const body = JSON.stringify({...selection, model, accountSession});
             const result = await fetch(base + 'intent', {...options, method: 'POST', body});

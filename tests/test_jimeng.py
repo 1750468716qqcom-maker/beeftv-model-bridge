@@ -223,7 +223,7 @@ class JimengTests(unittest.TestCase):
         with TestClient(self.bridge.app, base_url=self.api.BASE) as client, \
              patch.object(self.api.session, "submit", return_value=job):
             client.headers["Authorization"] = "Bearer " + self.api.API_KEY
-            reply = client.post("/beeftv/v1/images/generations", json={"model": "sample_image", "prompt": "白云"})
+            reply = client.post("/beeftv/v1/images/generations", json={"model": "sample_image", "prompt": "白云", "size":"1:1","quality":"2K","n":1})
             self.assertEqual(reply.status_code, 400)
             self.assertIn("20102", reply.json()["error"]["message"])
         self.assertEqual(self.api.beef_report(dict(job, kind="video"))["message"], job["error"]["message"])
@@ -244,7 +244,7 @@ class JimengTests(unittest.TestCase):
                   patch.object(self.api.session, "submit", return_value=job) as submit,
                   patch.object(self.jobs, "call", side_effect=[unconfirmed, view]) as cli):
                 client.headers["Authorization"] = "Bearer " + self.api.API_KEY
-                reply = client.post(endpoint, json={"model": job["model"], "prompt": "蓝天"}).json()
+                reply = client.post(endpoint, json={"model": job["model"], "prompt": "蓝天", "ratio":"16:9","resolution":"720p" if kind=="video" else "2K","duration":5}).json()
                 self.assertEqual((reply["status"], reply["id"]), ("pending", job["id"]))
                 for attempt in range(2):
                     result = client.get(endpoint + "/" + job["id"]).json()

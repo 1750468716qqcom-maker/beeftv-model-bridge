@@ -7,6 +7,7 @@ import time
 import uuid
 
 from dreamina import DATA, Problem, binding, call, digest, models, personal_space, prepare, project_file, uid
+from specs import check_draft, check_fields, check_uploaded_frames, expected_generation, validate_frames
 
 
 ACTIVE = {"queued", "in_progress", "unknown"}
@@ -113,25 +114,18 @@ def verify(job, options, mode):
     if result.get("dryRun") is not True or result.get("sideEffects") != []:
         raise Problem("即梦未返回有效的本地校验结果。", 502)
     plan = result["plan"]["generation"]
-    expected = {"model": job["model"], "mode": mode, "outputCount": job["count"]}
-    fields = {"--ratio":"ratio", "--width":"width", "--height":"height",
-              "--resolution":"resolution", "--duration":"durationSeconds"}
-    for flag, value in zip(options[::2], options[1::2]):
-        if flag in fields:
-            expected[fields[flag]] = value
-    for field, value in expected.items():
-        if plan.get(field) != value:
-            raise Problem(f"即梦预检返回的 {field} 与所选参数不一致，已停止提交。", 409, "plan_mismatch")
+    expected = expected_generation(job, dict(zip(options[::2], options[1::2])))
+    check_fields(plan, expected, "预检")
     return {"dry_run": True, "model": job["model"], "mode": mode, "count": job["count"],
             "references": len(job["uploads"]), "parameters": {
                 key: plan[key] for key in ("ratio", "width", "height", "resolution", "durationSeconds")
                 if key in plan}}
 
 
-def click_key(model, kind, prompt, size, ratio, seconds, images, videos, audios):
+def click_key(model, kind, mode, prompt, size, ratio, seconds, images, videos, audios):
     # The desktop may use CRLF while the protocol serializes LF.
     text = prompt.strip().replace("\r\n", "\n")
-    return (model, kind, digest(text.encode()), size.lower(), ratio, seconds, images, videos, audios)
+    return (model, kind, mode, digest(text.encode()), size.lower(), ratio, seconds, images, videos, audios)
 
 
 class CanvasLimits:
@@ -152,6 +146,9 @@ class CanvasLimits:
             if not isinstance(data.get(name), str) or not data[name].strip():
                 raise Problem("请在画布填写完整的生成参数。")
         kind = data["kind"]
+        mode = data.get("mode")
+        if mode not in (("t2i", "i2i") if kind == "image" else ("t2v", "first_last_frame", "m2v")):
+            raise Problem("请明确选择参考模式。", 400, "selection_mismatch")
         seconds = data.get("seconds") if kind == "video" else None
         ratio = data.get("ratio")
         count, ceiling = data.get("count"), data.get("ceiling")
@@ -162,7 +159,7 @@ class CanvasLimits:
                 or (kind == "video" and (type(seconds) is not int or seconds < 1))
                 or (ratio is not None and not isinstance(ratio, str))):
             raise Problem("请核对画布的数量、时长和积分上限。")
-        key = click_key(data["model"], kind, data["prompt"], data["resolution"], ratio, seconds, *refs)
+        key = click_key(data["model"], kind, mode, data["prompt"], data["resolution"], ratio, seconds, *refs)
         with self.lock:
             if data.get("accountSession") != self.account:
                 raise Problem("请先在 BeefTV 刷新即梦账号。", 403, "account_changed")
@@ -173,16 +170,21 @@ class CanvasLimits:
                                                 canvas=canvas if isinstance(canvas, str) else None,
                                                 action=uid(), retry=data.get("retry") is True)
 
-    def consume(self, job, prompt):
+    def consume(self, job, prompt, *, enforce_selection=False):
         refs = job["media"]
-        key = click_key(job["model"], job["kind"], prompt, job["size"], job.get("ratio"), job.get("seconds"),
+        key = click_key(job["model"], job["kind"], job["mode"], prompt,
+                        job.get("selectedSize", job["size"]), job.get("selectedRatio", job.get("ratio")), job.get("seconds"),
                         refs.count("image"), refs.count("video"), refs.count("audio"))
         with self.lock:
+            conflict = False
             for node, row in list(self.pending.items()):
                 if row["expires"] <= time.monotonic():
                     del self.pending[node]
                     continue
-                if row["key"] != key or job["count"] > row["count"]:
+                if (row["key"] != key or job["count"] > row["count"]
+                        or (job["kind"] == "image" and job["count"] != row["count"])):
+                    if row["key"][3] == key[3]:
+                        conflict = True
                     continue
                 # BeefTV can split one multi-output click into individual requests.
                 # Even an interrupted submission consumes its share, never a second allowance.
@@ -197,7 +199,9 @@ class CanvasLimits:
                 if row["count"]:
                     row["expires"] = time.monotonic() + 180
                 return portion
-        return 0
+            if enforce_selection and conflict:
+                raise Problem("收到的参数与本次画布选择不一致，已拦截提交。", 403, "selection_mismatch")
+        return None
 
 
 class Session:
@@ -249,6 +253,8 @@ class Session:
             return verify(job, args, mode)
         job["display_name"] = models()[model].get("displayName") or model
         job["media"] = [ref.kind for ref in refs]
+        if beef and body.get("_custom_selection"):
+            job["selectedSize"], job["selectedRatio"] = body["_custom_selection"]
         with self.lock:
             if self.switching:
                 raise Problem("即梦正在切换账号，请完成授权后再提交。", 409, "account_changed")
@@ -264,6 +270,7 @@ class Session:
                 raise Problem("生成已暂停或预算用完，请打开即梦设置面板调整本次总上限。",
                               402, "budget_disabled")
             if beef:
+                validate_frames(mode, job["ratio"], refs)
                 # Check the CLI's actual plan before creating drafts or uploading references.
                 verify(job, args, mode)
             space = personal_space()
@@ -272,22 +279,29 @@ class Session:
             if self.owner is not None and owner != self.owner:
                 raise Problem("当前即梦账号已更换，生成已停止。", 409, "account_changed")
             self.owner = owner
-            ceiling = self.canvas.consume(job, body["prompt"]) if per_click else None
+            selected = self.canvas.consume(job, body["prompt"], enforce_selection=True) if beef else None
+            ceiling = selected if per_click else None
             if beef and not idem:
                 previous = recoverable(job, job.pop("retry", False))
                 if previous:
                     return previous
+            if per_click and selected is None:
+                raise Problem("画布参数未核对通过。请核对模型、分辨率、比例、数量、时长和参考模式后再提交。",
+                              403, "selection_mismatch")
             if beef:
                 job["delivery"] = []
             job["project"] = project_for(self.owner)
             record(job)
             try:
                 resources = [ref.upload(job["project"], rid) for ref, rid in zip(refs, job["uploads"])]
+                if beef:
+                    job["uploads"] = resources
+                    check_uploaded_frames(call, job, resources)
                 result = call(*create_args(job, args, resources))
                 if (result["node"]["nodeId"] != job["node"]
                         or result["node"]["projectId"] != job["project"]):
                     raise Problem("即梦返回的节点与当前任务不匹配。", 409)
-                self.run_saved(job, ceiling)
+                self.run_saved(job, ceiling, expected_generation(job, options) if beef else None)
             except Problem as exc:
                 exc.error["id"] = job_id
                 if job["status"] == "preparing":
@@ -300,7 +314,7 @@ class Session:
                 raise
         return job
 
-    def run_saved(self, job, ceiling=None):
+    def run_saved(self, job, ceiling=None, expected=None):
         target = ["--project-id", job["project"], "--node-id", job["node"]]
         quote = call("node", "quote", *target)
         check_subject(quote, self.owner)
@@ -317,10 +331,15 @@ class Session:
             hint = ("请调整本次总预算。" if ceiling is None else "请点画布费用设置本次上限，再点生成。")
             raise Problem(f"即梦报价 {cost} 积分，可用上限 {available} 积分。已保留草稿。{hint}",
                           402, "over_budget", quoted=cost)
+        if expected is not None:
+            check_draft(call, job, expected)
         auth = call("node", "confirm", *target, "--credit-ceiling", cost)
         check_subject(auth, self.owner)
         if auth.get("creditCeiling") != cost or not auth.get("creditConfirmationToken"):
             raise Problem("即梦未确认本次积分上限。", 409, "credit_check_failed")
+        # The credit token bounds cost but does not freeze the saved draft.
+        if expected is not None:
+            check_draft(call, job, expected)
         # Record the attempt before crossing the billable boundary. Never replay it on timeout.
         record(job, status="unknown", quoted=cost, submittedAt=int(time.time()))
         if ceiling is None:

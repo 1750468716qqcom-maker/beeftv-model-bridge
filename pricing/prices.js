@@ -66,6 +66,24 @@ function frameRatio(width, height) {
     return width/a+':'+height/a;
 }
 
+function framePreset(width, height, ratios) {
+    const exact = frameRatio(width,height);
+    if (!exact) return '';
+    return ratios.find(value=>{
+        const [a,b]=value.split(':').map(Number);
+        const difference=Math.abs(width*b-height*a);
+        return difference<=2*Math.max(a,b) && difference*100<=height*a;
+    }) || exact;
+}
+
+function jimengMode(rule, input) {
+    if (rule.kind==='image') return input.images ? 'i2i' : 't2i';
+    if (!input.images && !input.videos && !input.audios) return 't2v';
+    const multi = input.videos || input.audios || input.allReferences ||
+        input.images > (rule.modes.first_last_frame?.maxImages ?? 0);
+    return multi ? 'm2v' : 'first_last_frame';
+}
+
 function jimengQuote(rule, input) {
     const {resolution, seconds, count, images, videos, audios, allReferences} = input;
     const video = rule.kind==='video';
@@ -109,11 +127,7 @@ function jimengQuote(rule, input) {
         return unavailable('待添加参考图','该模型需要图片输入');
     }
     if (video && !seconds) return unavailable('待选时长','即梦按视频时长计算积分');
-    let mode = images ? 'i2i' : 't2i';
-    if (video) {
-        const multi = hasMedia || allReferences || images > (rule.modes.first_last_frame?.maxImages ?? 0);
-        mode = !images && !hasMedia ? 't2v' : multi ? 'm2v' : 'first_last_frame';
-    }
+    const mode = jimengMode(rule,input);
     const limit = rule.modes[mode];
     if (mode === 'm2v') {
         if (!limit) return unavailable('请核对参考素材', '该模型不支持全能参考');
@@ -122,17 +136,20 @@ function jimengQuote(rule, input) {
     } else if (!limit || images<limit.minImages || images>limit.maxImages) {
         return unavailable('请核对参考图','参考图数量与所选模式不符');
     }
-    const frame = {};
+    const frame = {mode};
     if (mode==='first_last_frame') {
         const [first,last] = input.frameRatios || [];
         frame.aspect = first ? '随首帧 '+first : '随首帧';
         if (images===2 && first && last && first!==last) {
-            return {...frame,...unavailable('首尾帧比例不同','首帧 '+first+'，尾帧 '+last+'。请选择相同比例的两张图。')};
+            frame.frameHint='首帧 '+first+'，尾帧 '+last+'。请选择相同比例的两张图。';
+            return {...frame,blocked:true,...unavailable('首尾帧比例不同',frame.frameHint)};
         }
-        if (first && parts && first!==frameRatio(Number(parts[1]),Number(parts[2]))) {
+        if (first && parts && first!==input.ratio && first!==frameRatio(Number(parts[1]),Number(parts[2]))) {
             const multi = rule.modes.m2v;
             const alternative = images===1 && multi && !checkMixedReferences(multi,{image:1,video:0,audio:0});
-            frame.frameHint = '要生成 '+input.ratio+'，请换用该比例的'+(images===1?'首帧':'首尾帧')+
+            frame.blocked = true;
+            frame.fitRatio = rule.ratios.includes(first) ? first : '';
+            frame.frameHint = '首帧 '+first+' 与所选 '+input.ratio+' 不符。请换用同画幅的'+(images===1?'首帧':'首尾帧')+
                 (alternative?'，或切换全能参考。':'。');
         }
     }

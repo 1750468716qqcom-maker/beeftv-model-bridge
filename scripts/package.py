@@ -8,7 +8,7 @@ NAME = "beeftv-model-bridge"
 FILES = (
     "README.md", "VERSION", "requirements.txt", "main.py", "start.cmd", "configure.cmd", "update.cmd",
     "scripts/bootstrap.py", "scripts/update.py", "integration/beeftv.py", "integration/local.py",
-    "integration/recovery.py", "jimeng/artifacts.py", "jimeng/retrieval.py",
+    "integration/recovery.py", "jimeng/artifacts.py", "jimeng/retrieval.py", "jimeng/specs.py",
     "jimeng/api.py", "jimeng/bridge.py", "jimeng/catalog.py", "jimeng/dreamina.py", "jimeng/jobs.py",
     "jimeng/panel.html", "jimeng/member.py", "apijd/apijd_config.py", "apijd/audio_providers.py", "apijd/image_wire.py",
     "apijd/jd_quote.py", "apijd/menu.py", "apijd/mj.py", "apijd/rates.py", "apijd/station.py",

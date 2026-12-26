@@ -111,6 +111,9 @@ def recent(owner):
                 row["reason"] = {
                     "declined": "积分确认取消或超时，草稿已保留。",
                     "over_budget": "报价超过上限，草稿已保留。可在画布费用明细设置本次上限。",
+                    "plan_mismatch": "即梦草稿参数与画布选择不一致，已在扣费前停止。",
+                    "draft_changed": "即梦草稿或参考素材已变化，已在扣费前停止。",
+                    "frame_ratio_mismatch": "首尾帧与所选画幅不一致，请换用同画幅素材。",
                 }.get(job.get("blockedReason"), "已在提交前停止，未发起生成。")
             elif row["status"] == "failed":
                 if "owner" not in job and not error.get("serviceCode") and not _known_failures:
@@ -317,7 +320,7 @@ def install(app, session, retrieval=None):
 
     @app.post("/member/intent")
     def intent(body: dict):
-        if session.switching or not session.ask_each:
+        if session.switching:
             raise Problem("请先刷新即梦账号和预算。", 403, "account_changed")
         session.canvas.register(body)
         return {"ok": True}

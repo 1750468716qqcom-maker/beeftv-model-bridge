@@ -40,7 +40,7 @@ function watchJimengRetries(host, registerClick) {
         const quote = estimate(rule,{...input,allReferences});
         if (quote.pending || quote.partial || quote.needsReview || quote.currency!=='credits' ||
             !Number.isSafeInteger(quote.amount) || quote.amount<1) return;
-        return {nodeId,model,kind,prompt,...input,ceiling:quote.amount};
+        return {nodeId,model,kind,prompt,mode:quote.mode,...input,ceiling:quote.amount};
     }
 
     function eligible(button) {

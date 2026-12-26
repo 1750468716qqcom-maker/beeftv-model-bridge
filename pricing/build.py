@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parent
 PACKAGE = "beeftv-plugin-canvas-costs"
 MANIFEST = {
     "name": PACKAGE,
-    "version": "1.5.1",
+    "version": "1.6.0",
     "description": "连接即梦个人空间，同步积分与模型，在画布上估算即梦和 APIJD 费用。",
     "type": "module",
     "keywords": ["beeftv-plugin"],

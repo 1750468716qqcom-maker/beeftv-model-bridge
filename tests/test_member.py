@@ -219,7 +219,7 @@ class MemberTests(unittest.TestCase):
         status = self.client.get("/member/status", headers=DESKTOP).json()
         self.assertTrue(status["accountSession"])
         return {"accountSession": status["accountSession"], "nodeId": "a", "model": "sample",
-                "kind": "image", "prompt": "云", "resolution": "2K", "ratio": "1:1",
+                "kind": "image", "mode":"t2i", "prompt": "云", "resolution": "2K", "ratio": "1:1",
                 "count": 1, "images": 0, "videos": 0, "audios": 0, "ceiling": 3}
 
     def register_click(self, **changes):
@@ -234,14 +234,26 @@ class MemberTests(unittest.TestCase):
         self.jobs.save(self.cli.project_file(owner), {"id": "project", "owner": owner, "ready": True})
         self.enterContext(patch.object(self.jobs, "verify"))
         actions = []
+        draft = {}
+        self.draft = draft
 
-        def upstream(*args):
+        def upstream(*args, **kwargs):
             self.assertEqual(args[0], "node")
             action = args[1]
             actions.append(action)
             node = args[args.index("--node-id") + 1]
             subject = {"kind": "personal", "userId": self.account["userId"]}
+            if action == "show":
+                return {"projectId":"project", "nodes":[{"result":"FOUND","node":{
+                    "nodeId":node,"projectId":"project", "type":draft["type"], "status":"empty",
+                    "generation":draft["generation"],"resources":[]}}]}
             if action == "create":
+                opts = dict(zip(args[3::2],args[4::2]))
+                gen = dict(model=opts["--model"], mode=opts["--mode"], outputCount=opts["--count"],
+                           ratio=opts["--ratio"], resolution=opts["--resolution"], references=[])
+                if "--duration" in opts:
+                    gen["durationSeconds"] = opts["--duration"]
+                draft.update(type=args[2],generation=gen)
                 return {"node": {"nodeId": node, "projectId": "project"}}
             if action == "quote":
                 return {"totalMaxCredits": price, "items": [{"nodeId": node, "maxCredits": price}],
@@ -266,17 +278,122 @@ class MemberTests(unittest.TestCase):
         body = {"model": "sample", "prompt": "云", "quality": "2K", "size": "1:1", "n": 1, **changes}
         return self.client.post("/beeftv/v1/image/generations", json=body, headers=headers)
 
-    def assert_over_budget(self, response):
+    def assert_over_budget(self, response, code="over_budget"):
         self.assertEqual(response.status_code, 403)
         error = response.json()["error"]
-        self.assertEqual(error["code"], "over_budget")
+        self.assertEqual(error["code"], code)
         self.assertFalse({"id", "task_id", "taskId", "status_url"} & error.keys())
 
-    def test_paid_quote_without_click_stays_in_draft(self):
+    def test_missing_selection_stops_before_creating_a_draft(self):
         actions = self.simulate_generation(3)
-        self.assert_over_budget(self.submit_image())
-        self.assertEqual(actions, ["create", "quote"])
-        self.assertEqual(self.view.read(force=True)["recent"][0]["status"], "blocked")
+        self.assert_over_budget(self.submit_image(), "selection_mismatch")
+        self.assertEqual(actions, [])
+
+    def test_spec_changes_before_and_after_confirm_never_run(self):
+        actions = self.simulate_generation(2)
+        upstream = self.jobs.call.side_effect
+        for phase in ("quote", "confirm"):
+            for field, wrong in (("model","another"), ("ratio","16:9"), ("outputCount",2),
+                                 ("mode","i2i"), ("resolution","4K")):
+                with self.subTest(field=field, phase=phase):
+                    def drift(*args, **kwargs):
+                        result = upstream(*args, **kwargs)
+                        if args[1] == phase:
+                            self.draft["generation"][field] = wrong
+                        return result
+
+                    self.jobs.call.side_effect = drift
+                    self.register_click()
+                    self.assert_over_budget(self.submit_image(), "plan_mismatch")
+                    self.assertNotIn("run", actions)
+
+    def test_unselected_defaults_and_conflicting_fields_never_reach_dreamina(self):
+        actions = self.simulate_generation(0)
+        for bad in ({"quality":""}, {"model":""}, {"size":""}, {"resolution":"4K"},
+                    {"count":4}, {"ratio":"16:9","aspect_ratio":"1:1"}):
+            with self.subTest(bad=bad):
+                self.register_click()
+                self.assert_over_budget(self.submit_image(**bad), "selection_mismatch")
+        self.assertEqual(actions,[])
+
+    def test_unexpected_settings_blocked_even_when_free_or_under_session_budget(self):
+        actions = self.simulate_generation(0)
+        for budget in (None, 20):
+            if budget:
+                self.session.set_limit(budget)
+            self.register_click(ceiling=0, mode="i2i")
+            self.assert_over_budget(self.submit_image(), "selection_mismatch")
+        self.assertEqual(actions,[])
+
+    def test_draft_reference_order_and_identity_must_match(self):
+        import specs
+        expected = dict(model="example", mode="first_last_frame", outputCount=1, ratio="16:9",
+                        durationSeconds=4, resolution="480p")
+        job = dict(project="project",node="node",kind="video",uploads=["start","end"],media=["image","image"])
+        refs = [{"kind":"resource", "type":"image", "id":r} for r in job["uploads"]]
+        generation = dict(expected, references=refs, resolution="480P")
+        node = dict(nodeId="node",projectId="project",type="video",generation=generation,status="empty",resources=[])
+        read = Mock(return_value={"projectId":"project","nodes":[{"result":"FOUND","node":node}]})
+        specs.check_draft(read,job,expected)
+        for change in ({"references":refs[::-1]}, {"references":[]}, {"durationSeconds":5},
+                       {"resolution":"720p"}, {"mode":"m2v"}):
+            with patch.dict(generation,change), self.assertRaises(self.cli.Problem):
+                specs.check_draft(read,job,expected)
+        with patch.dict(node,status="running"), self.assertRaises(self.cli.Problem):
+            specs.check_draft(read,job,expected)
+        self.assertTrue(all(c.args[:2]==("node","show") for c in read.call_args_list))
+
+    def test_first_and_last_frame_pixels_checked_locally_and_on_dreamina(self):
+        from io import BytesIO
+        from PIL import Image
+        import specs
+        def frame(width,height):
+            data = BytesIO()
+            Image.new("RGB",(width,height)).save(data,format="PNG")
+            return self.cli.Reference(data.getvalue())
+
+        wide, square = frame(854,480), frame(640,640)
+        specs.validate_frames("first_last_frame","16:9",[wide,frame(1824,1024)])
+        specs.validate_frames("m2v","16:9",[square])
+        for values in ([square], [wide,square]):
+            with self.assertRaises(self.cli.Problem) as failure:
+                specs.validate_frames("first_last_frame","16:9",values)
+            self.assertEqual(failure.exception.error["code"], "frame_ratio_mismatch")
+        job = dict(project="project",mode="first_last_frame",ratio="16:9")
+        read = Mock(return_value={"sourceProjectId":"project","resourceId":"ref","type":"image",
+                                  "status":"success","image":{"width":640,"height":640}})
+        with self.assertRaises(self.cli.Problem) as failure:
+            specs.check_uploaded_frames(read,job,["ref"])
+        self.assertEqual(failure.exception.error["code"], "frame_ratio_mismatch")
+        self.assertEqual(read.call_args.args[:3],("resource","get","ref"))
+
+    def test_video_changed_in_transit_stops_before_any_upload_or_quote(self):
+        from test_jimeng import mode
+        model = {"model":"sample_video", "type":"video", "modes":[mode("t2v"),mode("first_last_frame",1,1)]}
+        for entry in model["modes"]:
+            next(f for f in entry["flags"] if f["flag"]=="--resolution")["values"].append("480p")
+        self.enterContext(patch.object(self.cli,"_catalog",{"sample_video": model}))
+        self.enterContext(patch.object(self.cli,"_catalog_until",float("inf")))
+        actions = self.simulate_generation(0)
+        headers = {"Authorization":"Bearer "+self.api.API_KEY}
+        body = dict(model="sample_video",ratio="16:9",resolution="480",duration=4,prompt="云")
+        settings = dict(model="sample_video",kind="video",mode="t2v",ratio="16:9",
+                        resolution="480p",seconds=4,ceiling=0)
+        for change in ({"duration":5},{"resolution":"720p"},{"ratio":"1:1"},
+                       {"resolution":""},{"duration":0},{"seconds":6},{"ratio":"auto"}):
+            with self.subTest(change=change):
+                self.register_click(**settings)
+                response = self.client.post("/beeftv/v1/video/generations",json={**body,**change},headers=headers)
+                self.assert_over_budget(response,"selection_mismatch")
+        import base64
+        from test_artifacts import PNG
+        self.register_click(**{**settings,"mode":"first_last_frame","images":1})
+        body.update(operation="image_to_video",images=["data:image/png;base64,"+base64.b64encode(PNG).decode()])
+        with patch.object(self.cli.Reference,"upload") as upload:
+            response = self.client.post("/beeftv/v1/video/generations",json=body,headers=headers)
+            self.assert_over_budget(response,"frame_ratio_mismatch")
+            upload.assert_not_called()
+        self.assertEqual(actions,[])
 
     def test_click_covers_one_generation_and_replay_returns_the_same_job(self):
         actions = self.simulate_generation(2)
@@ -290,8 +407,8 @@ class MemberTests(unittest.TestCase):
         self.assertNotIn("synthetic-approval", json.dumps(saved))
         self.assertNotIn(intent["accountSession"], json.dumps(saved))
         self.assertEqual(self.submit_image(idem="first").json()["id"], job_id)
-        self.assertEqual(actions, ["create", "quote", "confirm", "run"])
-        self.assert_over_budget(self.submit_image(idem="next"))
+        self.assertEqual(actions, ["create", "quote", "show", "confirm", "show", "run"])
+        self.assert_over_budget(self.submit_image(idem="next"), "selection_mismatch")
         self.assertEqual(actions.count("run"), 1)
         self.assertEqual(self.session.reserved, 0)
 
@@ -306,7 +423,7 @@ class MemberTests(unittest.TestCase):
         for change in ({"prompt": "山"}, {"size": "16:9"}, {"quality": "4K"}, {"n": 2}):
             with self.subTest(change=change):
                 self.register_click()
-                self.assert_over_budget(self.submit_image(**change))
+                self.assert_over_budget(self.submit_image(**change), "selection_mismatch")
         self.assertNotIn("confirm", actions)
         self.assertNotIn("run", actions)
 
@@ -318,7 +435,7 @@ class MemberTests(unittest.TestCase):
         self.desktop.return_value = False
         self.assertEqual(self.client.post("/member/intent", headers=DESKTOP, json=intent).status_code, 403)
         actions = self.simulate_generation(3)
-        self.assert_over_budget(self.submit_image())
+        self.assert_over_budget(self.submit_image(), "selection_mismatch")
         self.assertNotIn("run", actions)
 
     def test_switching_account_invalidates_a_click_and_its_session(self):
@@ -329,13 +446,15 @@ class MemberTests(unittest.TestCase):
         response = self.client.post("/member/intent", headers=DESKTOP, json=old)
         self.assertGreaterEqual(response.status_code, 400)
         actions = self.simulate_generation(3)
-        self.assert_over_budget(self.submit_image())
+        self.assert_over_budget(self.submit_image(), "selection_mismatch")
         self.assertNotIn("run", actions)
 
-    def test_zero_price_is_capped_at_zero_even_without_a_click(self):
+    def test_zero_price_requires_matching_settings_and_keeps_zero_ceiling(self):
         actions = self.simulate_generation(0)
+        self.assert_over_budget(self.submit_image(), "selection_mismatch")
+        self.register_click(ceiling=0)
         self.assertEqual(self.submit_image().json()["status"], "pending")
-        self.assertEqual(actions, ["create", "quote", "confirm", "run"])
+        self.assertEqual(actions, ["create", "quote", "show", "confirm", "show", "run"])
         self.assertEqual(self.session.reserved, 0)
 
     def test_session_budget_reserves_the_quote_and_blocks_overspending(self):
@@ -353,22 +472,22 @@ class MemberTests(unittest.TestCase):
     def test_split_video_action_limits_expiry_and_mismatches(self):
         canvas = self.session.canvas
         click = self.image_intent()
-        click.update(kind="video", model="sample_video", resolution="480p", ratio="16:9",
+        click.update(kind="video", mode="first_last_frame", model="sample_video", resolution="480p", ratio="16:9",
                      seconds=4, images=1, count=2, ceiling=16, canvasId="sample-canvas")
-        job = {"model":"sample_video", "kind":"video", "size":"480P", "seconds":4, "count":1,
+        job = {"model":"sample_video", "kind":"video", "mode":"first_last_frame", "size":"480P", "seconds":4, "count":1,
                "ratio":"16:9", "media":["image"]}
         canvas.register(click)
-        for change in ({"size":"720p"}, {"seconds":5}, {"media":[]}, {"media":["audio"]}):
-            self.assertEqual(canvas.consume(dict(job, **change), "云"), 0)
+        for change in ({"size":"720p"}, {"seconds":5}, {"media":[]}, {"media":["audio"]}, {"mode":"m2v"}):
+            self.assertIsNone(canvas.consume(dict(job, **change), "云"))
         first, second = dict(job), dict(job)
         self.assertEqual(canvas.consume(first, "云"), 8)
         self.assertEqual(canvas.consume(second, "云"), 8)
         self.assertEqual(first["action"], second["action"])
         self.assertEqual(first["canvasKey"], self.cli.digest(b"sample-canvas"))
-        self.assertEqual(canvas.consume(job, "云"), 0)
+        self.assertIsNone(canvas.consume(job, "云"))
         canvas.register(click)
         with patch.object(self.jobs.time, "monotonic", return_value=1e15):
-            self.assertEqual(canvas.consume(job, "云"), 0)
+            self.assertIsNone(canvas.consume(job, "云"))
 
     def test_accepted_timeout_restarts_recovers_and_delivers_same_job(self):
         import retrieval
@@ -376,8 +495,8 @@ class MemberTests(unittest.TestCase):
         actions = self.simulate_generation(3)
         original = self.jobs.call.side_effect
 
-        def lost_reply(*args):
-            result = original(*args)
+        def lost_reply(*args, **kwargs):
+            result = original(*args, **kwargs)
             if args[:2] == ("node", "run"):
                 raise self.cli.Problem("lost reply", 502, "cli_interrupted")
             return result
@@ -442,7 +561,7 @@ class MemberTests(unittest.TestCase):
         self.enterContext(patch.object(self.cli, "_catalog", {"sample_video":model}))
         self.enterContext(patch.object(self.cli, "_catalog_until", float("inf")))
         actions = self.simulate_generation(8)
-        self.register_click(model="sample_video",kind="video",ratio="16:9",seconds=4,
+        self.register_click(model="sample_video",kind="video",mode="t2v",ratio="16:9",seconds=4,
                             resolution="720P",ceiling=8)
         headers = {"Authorization":"Bearer " + self.api.API_KEY}
         route = "/beeftv/v1/video/generations"
@@ -479,4 +598,4 @@ class MemberTests(unittest.TestCase):
             self.assertEqual(self.jobs.read_job(task)["delivery"],[0])
             self.assertEqual(poll.call_count,1)
             self.assertEqual(fetch.call_count,1)
-            self.assertEqual(actions,["create","quote","confirm","run"])
+            self.assertEqual(actions,["create","quote","show","confirm","show","run"])
