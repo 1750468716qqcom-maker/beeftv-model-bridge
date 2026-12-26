@@ -78,6 +78,16 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.recover(), "detached")
         self.assertFalse(self.writes)
 
+    def test_next_model_keeps_previous_bound_asset_read_only(self):
+        self.task.update(status="succeeded", resultState="READY", outputs=[
+            dict(materializedAssetId="old-video", targetBinding={"nodeId":"node"})])
+        self.meta.update(model="jimeng-local::next", status="success", assetId="old-video")
+        self.wait["bound"] = True
+        self.assertEqual(self.recover(manual=True), "bound")
+        self.meta["assetId"] = "later-video"
+        self.assertEqual(self.recover(manual=True), "detached")
+        self.assertFalse(self.writes)
+
     def test_retryable_download_only_uses_original_task_and_stable_key(self):
         self.wait.update(pending=True, timedOut=True)
         self.assertEqual(self.recover(), "requested")

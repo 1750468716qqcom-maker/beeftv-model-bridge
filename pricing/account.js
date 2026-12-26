@@ -248,7 +248,7 @@ function createMemberUI(host) {
                     setNotice({id,text:data.error?.message || '请先刷新账号。'});
                     return;
                 }
-                setNotice({id,text:verb==='open' ? '' : '已请求取回原件。'});
+                setNotice({id,text:verb==='open' ? '' : '已请求取回原件。', updated:account.checkedAt});
                 if (verb==='recover') taskChanged();
             } catch {
                 setNotice({id,text:'请检查本机连接后再取回。'});
@@ -277,7 +277,8 @@ function createMemberUI(host) {
                         job.saved>0 && h('button',{type:'button',disabled:notice.pending,
                             onClick:()=>action(job,'open')},'打开文件夹'),
                         h('button',{type:'button',disabled:notice.pending,onClick:()=>action(job,'recover')},'取回原件')),
-                    notice.id===job.id && notice.text && h('small', {role:'status'},notice.text));
+                    notice.id===job.id && notice.text && (!notice.updated || notice.updated===account.checkedAt)
+                        && h('small', {role:'status'},notice.text));
             })) : h('p', {className: 'jm-muted'}, '暂无本机任务'),
             account.recent.length>limit && h('button',{type:'button',onClick:()=>setLimit(limit+10)},'查看更多'));
     }

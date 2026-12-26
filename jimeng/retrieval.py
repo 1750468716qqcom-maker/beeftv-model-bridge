@@ -115,7 +115,8 @@ class Retrieval:
                         if not outputs(brief) or brief.get("saved") or brief.get("downloadPending"):
                             continue
                     if not force and brief.get("status") not in ACTIVE:
-                        if not outputs(brief) or brief.get("restored") in ("bound", "detached", "saved"):
+                        if not outputs(brief) or (not brief.get("downloadPending")
+                                                  and brief.get("restored") in ("bound", "detached", "saved")):
                             continue
                     job = read_job(job_id)
                     delay = self.process(job, force)

@@ -46,7 +46,7 @@ def _node(call, task):
     node = doc["nodes"][0]
     meta = node.get("metadata") or {}
     if (node["id"] != node_id or "canvas_" + node["type"] != task["type"]
-            or meta.get("taskId") != task["id"] or meta.get("model") != task["model"]
+            or meta.get("taskId") != task["id"]
             or meta.get("taskClientOperationId") != task["clientOperationId"]):
         return None
     return doc["revision"], meta
@@ -95,12 +95,25 @@ def _recover(call, job, files, manual):
     original = _node(call, task)
     if not original:
         return "detached"
+    # Selecting the next model can change the composer without replacing the
+    # currently displayed result. Only accept a read-only match to its asset.
+    meta = original[1]
+    if meta.get("model") != task["model"]:
+        existing = meta.get("assetId")
+        outputs = task.get("outputs") or []
+        if (not existing or meta.get("status") != "success" or task.get("status") != "succeeded"
+                or not any(item.get("materializedAssetId") == existing
+                           and (item.get("targetBinding") or {}).get("nodeId") == target["nodeId"]
+                           for item in outputs)):
+            return "detached"
     wait = call("ops", "call", "task.wait", params={**target, "timeoutMs": 0})
     if (wait.get("taskIds") != [task["id"]] or wait.get("canvasId") != target["canvasId"]
             or wait.get("nodeId") != target["nodeId"]):
         return "detached"
     if wait.get("bound") is True:
         return "bound"
+    if meta.get("model") != task["model"]:
+        return "detached"
     if wait.get("bound") is not False or wait.get("cancelled"):
         return "saved"
     # task.wait also sets pending for a failed task with a retrievable result.
