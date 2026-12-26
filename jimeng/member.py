@@ -18,14 +18,14 @@ from jobs import ACTIVE, failure_details, load, read_job, record, record_lock, s
 ORIGINS = {"http://wails.localhost", "https://wails.localhost"}
 ROUTES = {"/member/status": "GET", "/member/login": "POST", "/member/sync": "POST",
           "/member/intent": "POST", "/member/recover": "POST", "/member/open": "POST",
-          "/member/video": "POST"}
+          "/member/video": "POST", "/member/ledger": "POST"}
 
 
-def desktop_client(port):
+def desktop_client(port, server_port=17891):
     """Only the current user's BeefTV WebView may read the local account view."""
     try:
         pid = next((row.pid for row in psutil.net_connections(kind="tcp4") if row.pid
-                    and row.laddr == ("127.0.0.1", port) and row.raddr == ("127.0.0.1", 17891)), None)
+                    and row.laddr == ("127.0.0.1", port) and row.raddr == ("127.0.0.1", server_port)), None)
         if not pid:
             return False
         process = psutil.Process(pid)
@@ -152,6 +152,7 @@ class Member:
         self.lock = threading.Lock()
         self.sync_models = None
         self.find_video = None
+        self.ledger = None
         self.saved = None
         self.message = ""
         self.checked = 0
@@ -186,9 +187,11 @@ class Member:
                     record(current, videoSpec=spec)
                     self.saved = None
                     job = current
+        sound = artifacts.sound_check(job)
         if self.session.switching or binding() != account:
             return None
         return {"model": job["model"], "name": job.get("display_name") or job["model"],
+                **({"hasAudio": sound != "missing", "audioCheck": sound} if sound != "unknown" else {}),
                 "quoted": job.get("quoted"), **video_fields(job)}
 
     def read(self, force=False, sync=False):
@@ -282,16 +285,16 @@ class Member:
                 self.message = "已登录，请检查本机连接并点击同步模型。"
 
 
-def install(app, session, retrieval=None):
-    member = Member(session)
-
+def desktop_routes(app, member=None, ledger=None):
+    port = 17891 if member else 17892
+    routes = ROUTES if member else {"/member/ledger": "POST"}
     @app.middleware("http")
     async def member_access(request: Request, call_next):
-        method = ROUTES.get(request.url.path)
+        method = routes.get(request.url.path)
         if not request.url.path.startswith("/member/"):
             return await call_next(request)
         origin = request.headers.get("origin")
-        if (not method or origin not in ORIGINS or request.headers.get("host") != "127.0.0.1:17891"
+        if (not method or origin not in ORIGINS or request.headers.get("host") != f"127.0.0.1:{port}"
                 or not request.client or request.client.host != "127.0.0.1"):
             return Response(status_code=403)
         headers = {"Access-Control-Allow-Origin": origin, "Vary": "Origin", "Cache-Control": "no-store"}
@@ -300,12 +303,28 @@ def install(app, session, retrieval=None):
                             "Access-Control-Max-Age": "300", "Access-Control-Allow-Private-Network": "true"})
             return Response(status_code=204, headers=headers)
         if (request.method != method or request.headers.get("x-beeftv-member") != "1" or
-                not desktop_client(request.client.port)):
+                not desktop_client(request.client.port, port)):
             return JSONResponse({"state": "error", "message": "请从 BeefTV 桌面应用打开即梦账号。"}, 403, headers=headers)
-        member.desktop_seen = int(time.time())
+        if member:
+            member.desktop_seen = int(time.time())
         response = await call_next(request)
         response.headers.update(headers)
         return response
+
+    @app.post("/member/ledger")
+    def report(body: dict):
+        service = member.ledger if member else ledger
+        if not service or (member and member.session.switching):
+            return JSONResponse({"state": "unavailable"}, 503)
+        try:
+            return service.report(body.get("canvasId"), body.get("force") is True)
+        except Exception:
+            return JSONResponse({"state": "unavailable"}, 503)
+
+
+def install(app, session, retrieval=None):
+    member = Member(session)
+    desktop_routes(app, member=member)
 
     @app.get("/member/status")
     def status(refresh: bool = False):

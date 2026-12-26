@@ -133,6 +133,8 @@ def profile(model, price):
         capability = video_capability(modes, flags, references)
     title = price.get("title") or model.get("displayName") or model["model"]
     hints = [price["note"]] if price.get("note") else []
+    if model["model"] == "seedance_pro_fast":
+        hints.append("按无声模型处理，默认在扣费前拦截，请为有声镜头选择其他型号")
     if not image and "reference_to_video" in capability["operations"]:
         mixed = capability["operationReferences"]["reference_to_video"]
         limits = [("图片", mixed["maxImages"]), ("视频", mixed["maxVideos"]), ("音频", mixed["maxAudios"])]

@@ -50,6 +50,16 @@ class ArtifactTests(unittest.TestCase):
         self.artifacts = importlib.import_module("artifacts")
         self.sleep = self.enterContext(patch.object(self.artifacts.time, "sleep"))
 
+    def test_audio_uses_actual_track_handlers_only(self):
+        def track(handler):
+            return box(b"trak", box(b"mdia", box(b"hdlr", bytes(8) + handler)))
+
+        path = self.cli.DATA / "track.mp4"
+        with patch.object(self.artifacts, "cached", return_value=(path, "video/mp4")):
+            for extra, expected in ((b"", False), (track(b"soun"), True), (box(b"trak", b"no"), None)):
+                path.write_bytes(box(b"mdat", b"soun") + box(b"moov", track(b"vide") + extra))
+                self.assertIs(self.artifacts.audio_track(self.job), expected)
+
     def pin(self, owner):
         self.profile.write_text(json.dumps({"profile": "test", "owner": owner}), encoding="utf-8")
 

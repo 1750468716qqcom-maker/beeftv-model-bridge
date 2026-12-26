@@ -6,6 +6,7 @@ import threading
 import time
 import uuid
 
+import artifacts
 from dreamina import DATA, Problem, binding, call, digest, models, personal_space, prepare, project_file, uid
 from specs import check_draft, check_fields, check_uploaded_frames, expected_generation, validate_frames
 
@@ -128,6 +129,44 @@ def click_key(model, kind, mode, prompt, size, ratio, seconds, images, videos, a
     return (model, kind, mode, digest(text.encode()), size.lower(), ratio, seconds, images, videos, audios)
 
 
+def check_video_sound(job):
+    """Called inside the submission lock, before uploads, drafts or charges."""
+    if job["kind"] != "video" or job.get("allowSilent"):
+        return
+    if job["model"] == "seedance_pro_fast":
+        raise Problem("1.0 Fast 按无声模型处理，已在扣费前停止。请换模型，或在费用明细中选择本次接受无声。",
+                      403, "audio_required")
+    history = []
+    for file in (DATA / "tasks").glob("*.json"):
+        previous = load(file)
+        if (previous.get("kind") != "video" or previous.get("allowSilent")
+                or any(previous.get(k) != job.get(k) for k in ("owner", "model", "mode", "size"))
+                or (job.get("canvasKey") and previous.get("canvasKey")
+                    and previous["canvasKey"] != job["canvasKey"])):
+            continue
+        if previous.get("status") in ACTIVE:
+            raise Problem("上一条视频仍在生成，请先核对它的声音。本条已在扣费前停止。",
+                          403, "audio_pending")
+        if previous.get("status") == "completed":
+            history.append(previous)
+    if not history:
+        if job["count"] > 1:
+            raise Problem("请先生成 1 条验证声音，再批量生成。", 403, "audio_pending")
+        return
+    last = max(history, key=lambda j: (j.get("submittedAt", 0), j.get("created", 0)))
+    for index in range(last["count"]):
+        sound = artifacts.sound_check(last, index)
+        if sound == "audible":
+            continue
+        if sound in ("missing", "quiet"):
+            raise Problem("上一条原片无音轨或音量极低，本次已在扣费前停止。请更换模型或选择本次接受无声。",
+                          403, "audio_required")
+        if sound == "track":
+            raise Problem("检测到音轨，需要 FFmpeg 验证音量后继续。也可在费用明细中选择本次接受无声。",
+                          403, "audio_pending")
+        raise Problem("上一条原片的声音尚未核实，本次已在扣费前停止。请先取回原片。", 403, "audio_pending")
+
+
 class CanvasLimits:
     """Consume a displayed credit cap only for the corresponding desktop action."""
 
@@ -168,7 +207,8 @@ class CanvasLimits:
             canvas = data.get("canvasId")
             self.pending[data["nodeId"]] = dict(key=key, expires=now + 45, count=count, ceiling=ceiling,
                                                 canvas=canvas if isinstance(canvas, str) else None,
-                                                action=uid(), retry=data.get("retry") is True)
+                                                action=uid(), retry=data.get("retry") is True,
+                                                allow_silent=kind == "video" and count == 1 and data.get("allowSilent") is True)
 
     def consume(self, job, prompt, *, enforce_selection=False):
         refs = job["media"]
@@ -194,6 +234,8 @@ class CanvasLimits:
                 if not row["count"]:
                     del self.pending[node]
                 job.update(nodeKey=digest(node.encode()), action=row["action"], retry=row["retry"])
+                if row["allow_silent"]:
+                    job["allowSilent"] = True
                 if row["canvas"]:
                     job["canvasKey"] = digest(row["canvas"].encode())
                 if row["count"]:
@@ -289,6 +331,7 @@ class Session:
                 raise Problem("画布参数未核对通过。请核对模型、分辨率、比例、数量、时长和参考模式后再提交。",
                               403, "selection_mismatch")
             if beef:
+                check_video_sound(job)
                 job["delivery"] = []
             job["project"] = project_for(self.owner)
             record(job)

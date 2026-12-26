@@ -67,7 +67,8 @@ beef = APIRouter(prefix="/beeftv/v1", dependencies=[Depends(authorize)])
 async def problem_response(request, exc):
     if request.url.path.startswith("/beeftv/") and exc.error.get("code") in (
             "account_changed", "insufficient_credits", "over_budget", "budget_disabled", "plan_mismatch",
-            "draft_changed", "selection_mismatch", "frame_ratio_mismatch", "frame_size_unknown"):
+            "draft_changed", "selection_mismatch", "frame_ratio_mismatch", "frame_size_unknown",
+            "audio_required", "audio_pending"):
         return JSONResponse({"error": {"code": exc.error["code"], "message": exc.error["message"]}}, status_code=403)
     return JSONResponse({"error": exc.error}, status_code=exc.status)
 

@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 
 const source = readFileSync(process.argv[2], 'utf8');
-const code = source + '\nexport { selectedModel, summaryValues, frameRatio, collectInputs, video480Plan, configureVideo, framePreset };';
+assert.match(source,/\.canvas-model-picker-label\[data-bt-model-name\]::after\{content:attr\(data-bt-model-name\)/);
+assert.doesNotMatch(source, /portal\([^;]*,\s*panel\.label\)/);
+const code = source + '\nexport { selectedModel, summaryValues, frameRatio, collectInputs, video480Plan, configureVideo, framePreset, planTargets, planSpec, revisedPlan, revisionMessage, planSummary, ledgerTotals, describeVideoResult, flashPreset };';
 const client = await import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'));
 
 function quote(id, summary, options = {}, channel = 'jimeng-local') {
@@ -14,6 +16,35 @@ function quote(id, summary, options = {}, channel = 'jimeng-local') {
 
 assert.equal(client.selectedModel('other::seedance_2.5', 'video'), null);
 assert.equal(client.selectedModel('jimeng-local::seedance_2.5', 'image'), null);
+{
+    const fast='jimeng-local::seedance_pro_fast';
+    const flash='jimeng-local::seedance_2.6_flash';
+    const nodes=['one','two'].map(id=>({id,title:id,type:'video',metadata:{
+        model:fast,seconds:5,vquality:'720',size:'16:9',videoStartFrameNodeId:'ref'
+    }}));
+    nodes.push({id:'three',title:'three',type:'image',metadata:{model:'jimeng-local::seedream_5.5'}});
+    const specs=nodes.map(n=>client.planSpec(n));
+    assert.deepEqual(client.planTargets(['one'],[...nodes,nodes[0]]),[]);
+    const one=client.revisedPlan(specs,'video','two',[flash,fast,flash]);
+    assert.deepEqual(one.variants.map(v=>v.model),[fast,flash,fast,specs[2].model]);
+    assert.match(client.revisionMessage(one),/同级草稿/);
+    assert.match(client.revisionMessage(one),/禁止沿用旧授权/);
+    assert.match(client.planSummary(one),/无声/);
+    assert.equal(client.revisedPlan(specs,'video','all',[fast,flash]),null);
+    const batch=client.revisedPlan(specs,'video','all',[flash]);
+    assert.deepEqual(batch.variants.map(v=>v.model),[flash,flash,specs[2].model]);
+    assert.equal(client.flashPreset(specs[0].input).patch.seconds,'5');
+    assert.equal(client.flashPreset(specs[0].input).patch.vquality,'720p');
+    const result={model:fast,resolution:'720p',seconds:5,verified:true};
+    assert.match(client.describeVideoResult({...result,hasAudio:false}).short,/无音轨/);
+    assert.match(client.describeVideoResult({...result,hasAudio:true,audioCheck:'quiet'}).short,/音量极低/);
+    const total=client.ledgerTotals([
+        {kind:'image',supplier:'APIJD',qty:2,amount:0.04,status:'succeeded',source:'receipt'},
+        {kind:'video',supplier:'即梦',qty:1,amount:10,status:'succeeded',source:'balance'},
+        {kind:'image',supplier:'即梦',qty:0,held:7,status:'failed',source:'unknown'},
+    ]);
+    assert.deepEqual([total.images,total.videos,total.usd,total.points,total.unknown],[2,1,0.04,10,1]);
+}
 {
     const fast='jimeng-local::seedance_pro_fast';
     const flash='jimeng-local::seedance_2.6_flash';

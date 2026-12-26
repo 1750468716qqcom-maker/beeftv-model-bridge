@@ -9,6 +9,8 @@ import secrets
 import sys
 
 from integration import beeftv as bt
+from integration.ledger import CanvasLedger
+from integration.assistant import install_assistant, workspace_folder
 from integration.local import api_server, home, instance_lock, protected_read, protected_write, reserve, serving
 from pricing.build import build
 
@@ -114,6 +116,11 @@ async def configure(root, state, change, check_only, stack):
             return []
         previous = protected_read(key_path)
         sources, keys = choose_sources(state, previous, change)
+        folder = workspace_folder(client)
+        env = dict(client)
+        if folder:
+            env["BEEFTV_DATA_DIR"] = str(folder)
+        ledger = CanvasLedger(cli, env, root / "billing", (lambda: keys) if "apijd" in sources else None)
         ports = {"jimeng": 17891, "apijd": 17892}
         listeners = {key: stack.enter_context(reserve(ports[key])) for key in sources}
         channels, tokens, manifests = [], {}, []
@@ -122,6 +129,12 @@ async def configure(root, state, change, check_only, stack):
             profiles, specs = member_models()
             import bridge
             from integration.recovery import find_video, recover
+            def member_state():
+                space = bridge.member.bind_current()
+                return bridge.DATA, space["owner"], space["credits"]
+
+            ledger.member = member_state
+            bridge.accounts.ledger = ledger
             bridge.accounts.find_video = lambda body: find_video(cli, client, body)
             bridge.api.retrieval.reconnect = lambda job, files, manual=False: recover(
                 cli, client, job, files, manual=manual)
@@ -139,7 +152,8 @@ async def configure(root, state, change, check_only, stack):
             prices = info["rates"]
             for channel in info["channels"]:
                 tokens[channel["id"]] = account["tokens"][channel["id"].removeprefix("apijd-")]
-            application = station.create_app(account, station.read_catalog())
+            application = station.create_app(account, station.read_catalog(),
+                                             ledger=None if "jimeng" in sources else ledger)
             running.append(stack.enter_context(serving(api_server(application), listeners["apijd"])))
         package = build(root / "pricing", profiles, specs, prices, member="jimeng" in sources)
         state["sources"] = sources
@@ -151,6 +165,11 @@ async def configure(root, state, change, check_only, stack):
             protected_write(key_path, account)
         await bt.install(call, channels, tokens, manifests, package, state, save)
         save()
+        try:
+            if not folder or not install_assistant(folder):
+                print("请按 README 中的助手配置说明合并本地偏好。")
+        except (OSError, ValueError):
+            print("助手偏好需要手动合并，详见 README。")
         if "jimeng" in sources:
             other = [ch for ch in channels if ch["id"] != "jimeng-local"]
 

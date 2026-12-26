@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parent
 PACKAGE = "beeftv-plugin-canvas-costs"
 MANIFEST = {
     "name": PACKAGE,
-    "version": "1.6.0",
+    "version": "1.8.0",
     "description": "连接即梦个人空间，同步积分与模型，在画布上估算即梦和 APIJD 费用。",
     "type": "module",
     "keywords": ["beeftv-plugin"],
@@ -151,7 +151,7 @@ def build(target: Path, jimeng_profiles: dict, jimeng_specs: dict, apijd_rates: 
     parts = [f"const rates = {data};", f'const rateDate = "{date.today().isoformat()}";']
     parts.append("const memberEnabled = " + json.dumps(bool(member or jimeng_profiles)) + ";")
     parts.extend((ROOT / f).read_text(encoding="utf-8") for f in (
-        "prices.js", "account.js", "retry.js", "video-result.js", "display.js"))
+        "prices.js", "account.js", "retry.js", "video-result.js", "replan.js", "ledger.js", "display.js"))
     manifest = deepcopy(MANIFEST)
     if any(row["capability"] == "video" for row in jimeng_profiles.values()):
         manifest["beeftv"]["permissions"].append("canvas.write")

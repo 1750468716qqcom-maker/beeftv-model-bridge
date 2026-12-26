@@ -8,11 +8,14 @@ function describeVideoResult(video) {
     const duration = video.seconds > 0 ? Number(video.seconds)+' 秒' : '';
     const pixels = video.width > 0 && video.height > 0 ? video.width+'×'+video.height : '';
     const model = (video.name || video.model).replace(/^即梦\s+/, '');
-    const short = [tier, duration].filter(Boolean).join(' · ');
+    const sound = video.audioCheck==='quiet' ? '音量极低' : video.audioCheck==='audible' ? '有声'
+        : video.hasAudio===true ? '有音轨' : video.hasAudio===false ? '无音轨' : '';
+    const short = [tier, duration, sound].filter(Boolean).join(' · ');
     const detail = [model, short, pixels].filter(Boolean).join(' · ');
     const source = video.verified ? '已核对即梦回执' : '按原任务记录，回执待核对';
     const requested = video.requested && resolutionId(video.requested).toUpperCase();
-    const hint = [detail, source, requested && requested!==tier ? '提交档位 '+requested : '']
+    const hint = [detail, source, video.hasAudio===false && '即梦原件未包含音频，打开播放音量也无法恢复。',
+        requested && requested!==tier ? '提交档位 '+requested : '']
         .filter(Boolean).join('\n');
     return {short, detail, hint, verified:video.verified};
 }

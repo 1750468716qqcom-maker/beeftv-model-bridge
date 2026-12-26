@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 import re
 import stat
+import shutil
+import subprocess
 from tempfile import TemporaryDirectory
 import threading
 import time
@@ -66,15 +68,13 @@ def _target(job, index):
     return folder(job) / f"{index + 1:02d}-{digest(resource.encode())[:24]}"
 
 
-def _complete_mp4(stream, size):
-    """Walk ISO BMFF box boundaries, allowing either fast-start or a final moov box."""
-    offset = 0
-    required = {b"ftyp", b"moov", b"mdat"}
-    while offset < size:
+def _boxes(stream, offset, end):
+    """Read box boundaries without scanning the encoded movie data."""
+    while offset < end:
         stream.seek(offset)
         header = stream.read(8)
-        if len(header) != 8:
-            return False
+        if len(header) != 8 or end - offset < 8:
+            raise ValueError("Missing box header")
         length = int.from_bytes(header[:4], "big")
         box = header[4:]
         header_size = 8
@@ -82,13 +82,76 @@ def _complete_mp4(stream, size):
             length = int.from_bytes(stream.read(8), "big")
             header_size = 16
         elif length == 0:
-            length = size - offset
-        if length < header_size or length > size - offset:
-            return False
-        if length > header_size:
-            required.discard(box)
+            length = end - offset
+        if length < header_size or length > end - offset:
+            raise ValueError("Invalid box length")
+        yield box, offset + header_size, offset + length
         offset += length
+
+
+def _complete_mp4(stream, size):
+    required = {b"ftyp", b"moov", b"mdat"}
+    try:
+        for box, start, end in _boxes(stream, 0, size):
+            if end > start:
+                required.discard(box)
+    except ValueError:
+        return False
     return not required
+
+
+def audio_track(job, index=0):
+    """Only report absence when each track has a readable media handler."""
+    try:
+        found = cached(job, index)
+        if not found or found[1] != "video/mp4":
+            return None
+        path = found[0]
+        with path.open("rb") as stream:
+            def children(parents, name):
+                return [(a, b) for start, end in parents
+                        for box, a, b in _boxes(stream, start, end) if box == name]
+
+            movies = children([(0, path.stat().st_size)], b"moov")
+            tracks = children(movies, b"trak")
+            handlers = set()
+            for track in tracks:
+                offsets = children(children([track], b"mdia"), b"hdlr")
+                if len(offsets) != 1 or offsets[0][1] - offsets[0][0] < 12:
+                    return None
+                stream.seek(offsets[0][0] + 8)
+                handlers.add(stream.read(4))
+            if b"vide" in handlers:
+                return b"soun" in handlers
+    except (Problem, OSError, ValueError, KeyError):
+        return None
+
+
+def sound_check(job, index=0):
+    """Check the original download, including audio samples when FFmpeg is installed."""
+    present = audio_track(job, index)
+    if present is not True:
+        return "missing" if present is False else "unknown"
+    executable = shutil.which("ffmpeg")
+    if not executable:
+        try:
+            from imageio_ffmpeg import get_ffmpeg_exe
+            executable = get_ffmpeg_exe()
+        except (ImportError, RuntimeError, OSError):
+            return "track"
+    path = _target(job, index).with_suffix(".mp4")
+    try:
+        result = subprocess.run(
+            [executable, "-nostdin", "-hide_banner", "-v", "info", "-protocol_whitelist", "file",
+             "-f", "mov", "-i", str(path), "-map", "0:a:0", "-af", "volumedetect", "-f", "null", "-"],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=12,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        match = re.search(rb"max_volume:\s*(-?\d+(?:\.\d+)?) dB", result.stderr)
+        if result.returncode or not match:
+            return "unknown"
+        return "audible" if float(match[1]) > -55 else "quiet"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
 
 
 def _format(stream, size, kind):

@@ -91,6 +91,59 @@ class MemberTests(unittest.TestCase):
         self.lookup.assert_not_called()
         self.assertFalse(self.session.switching)
 
+    def test_audio_gate_checks_previous_clip_and_rejects_silent_models(self):
+        self.member.bind_current()
+        gate = self.jobs.check_video_sound
+        current = dict(kind="video", model="seedance_pro_fast", owner=self.owner, mode="first_last_frame",
+                       size="720p", count=1, canvasKey="a")
+        with self.assertRaises(self.cli.Problem) as stopped:
+            gate(current)
+        self.assertEqual(stopped.exception.error["code"], "audio_required")
+        gate(dict(current, allowSilent=True))
+        current["model"] = "sample_video"
+        gate(current)
+        with self.assertRaises(self.cli.Problem):
+            gate(dict(current, count=2))
+        job = dict(current, id=self.cli.uid(), status="queued", created=1)
+        self.jobs.record(job)
+        with self.assertRaises(self.cli.Problem) as pending:
+            gate(current)
+        self.assertEqual(pending.exception.error["code"], "audio_pending")
+        gate(dict(current, canvasKey="other"))
+        self.jobs.record(job, status="completed")
+        for condition in ("quiet", "unknown", "missing", "track", "audible"):
+            with self.subTest(condition=condition), patch.object(self.jobs.artifacts, "sound_check", return_value=condition):
+                if condition == "audible":
+                    gate(current)
+                else:
+                    with self.assertRaises(self.cli.Problem):
+                        gate(current)
+
+    def test_single_silent_override_cannot_authorize_a_second_video(self):
+        canvas = self.session.canvas
+        click = dict(self.image_intent(), kind="video", mode="t2v", model="seedance_pro_fast", seconds=5,
+                     resolution="720p", ratio="16:9", allowSilent=True)
+        job = dict(model=click["model"], kind="video", mode="t2v", size="720p", seconds=5,
+                   media=[], count=1, ratio="16:9")
+        canvas.register(click)
+        first, second = dict(job), dict(job)
+        self.assertEqual(canvas.consume(first, "云"), click["ceiling"])
+        self.assertTrue(first["allowSilent"])
+        self.assertIsNone(canvas.consume(second, "云"))
+        self.assertNotIn("allowSilent", second)
+        canvas.register(dict(click, count=2))
+        canvas.consume(second, "云")
+        self.assertNotIn("allowSilent", second)
+
+    def test_ledger_only_uses_current_desktop(self):
+        self.view.ledger = Mock()
+        self.view.ledger.report.return_value = {"rows":[]}
+        args = {"canvasId":"test", "force":True}
+        self.assertEqual(self.client.post("/member/ledger", json=args).status_code, 403)
+        self.view.ledger.report.assert_not_called()
+        self.assertEqual(self.client.post("/member/ledger", json=args, headers=DESKTOP).json(), {"rows":[]})
+        self.view.ledger.report.assert_called_once_with("test", True)
+
     def video_fixture(self):
         self.member.bind_current()
         job = {"id": self.cli.uid(), "owner": self.owner, "kind": "video", "model": "sample_video",

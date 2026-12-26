@@ -244,12 +244,14 @@ def audio_result(result):
     return result
 
 
-def create_app(accounts,groups,transport=None):
+def create_app(accounts,groups,transport=None,ledger=None):
     api = FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
     upstream = Station(accounts,transport)
 
     @api.middleware('http')
     async def authenticate(request:Request,call_next):
+        if ledger is not None and request.url.path == '/member/ledger':
+            return await call_next(request)
         if request.headers.get('host') not in ('127.0.0.1:17892','localhost:17892') or request.headers.get('origin'):
             return JSONResponse({'error':{'message':'仅接受本机 BeefTV 请求'}},403)
         if request.url.path!='/health':
@@ -260,6 +262,10 @@ def create_app(accounts,groups,transport=None):
             if not token or not hmac.compare_digest(request.headers.get('authorization','').encode(),('Bearer '+token).encode()):
                 return JSONResponse({'error':{'message':'本地渠道授权无效'}},401)
         return await call_next(request)
+
+    if ledger is not None:
+        from member import desktop_routes
+        desktop_routes(api, ledger=ledger)
 
     @api.exception_handler(HTTPException)
     async def error(request,exc):
